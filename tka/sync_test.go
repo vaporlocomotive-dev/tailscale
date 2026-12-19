@@ -620,3 +620,40 @@ func TestSyncFromFarBehindFork(t *testing.T) {
 		t.Errorf("control plane failed to find missing AUMs for node: %v", err)
 	}
 }
+
+type countingChonk struct {
+	Chonk
+	aumCalls int
+}
+
+func (c *countingChonk) AUM(hash AUMHash) (AUM, error) {
+	c.aumCalls++
+	return c.Chonk.AUM(hash)
+}
+
+func TestComputeSyncIntersectionForkStopsAtGenesis(t *testing.T) {
+	c := newTestchain(t, `
+        A1 -> A2
+        A1 -> B2
+        B2.hashSeed = 7
+    `)
+	counting := &countingChonk{Chonk: c.Chonk()}
+	localOffer := SyncOffer{
+		Head:      c.AUMHashes["A2"],
+		Ancestors: []AUMHash{c.AUMHashes["A1"]},
+	}
+	remoteOffer := SyncOffer{
+		Head:      c.AUMHashes["B2"],
+		Ancestors: []AUMHash{c.AUMHashes["A1"]},
+	}
+	got, err := computeSyncIntersection(counting, localOffer, remoteOffer)
+	if err != nil {
+		t.Fatalf("computeSyncIntersection failed: %v", err)
+	}
+	if counting.aumCalls >= 20 {
+		t.Fatalf("AUM called %d times on 2-level fork; expected early stop at genesis (< 20)", counting.aumCalls)
+	}
+	if got.headIntersection != nil || got.tailIntersection == nil || *got.tailIntersection != c.AUMHashes["A1"] {
+		t.Fatalf("intersection = %+v; want tailIntersection=A1 (%v)", got, c.AUMHashes["A1"])
+	}
+}

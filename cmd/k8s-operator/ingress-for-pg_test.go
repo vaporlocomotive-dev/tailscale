@@ -742,23 +742,6 @@ func TestIngressPGReconciler_HTTPEndpoint(t *testing.T) {
 func TestIngressPGReconciler_HTTPRedirect(t *testing.T) {
 	ingPGR, fc, ft := setupIngressTest(t)
 
-	// Create backend Service that the Ingress will route to
-	backendSvc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "default",
-		},
-		Spec: corev1.ServiceSpec{
-			ClusterIP: "10.0.0.1",
-			Ports: []corev1.ServicePort{
-				{
-					Port: 8080,
-				},
-			},
-		},
-	}
-	mustCreate(t, fc, backendSvc)
-
 	// Create test Ingress with HTTP redirect enabled
 	ing := &networkingv1.Ingress{
 		TypeMeta: metav1.TypeMeta{Kind: "Ingress", APIVersion: "networking.k8s.io/v1"},
@@ -867,23 +850,6 @@ func TestIngressPGReconciler_HTTPRedirect(t *testing.T) {
 func TestIngressPGReconciler_HTTPEndpointAndRedirectConflict(t *testing.T) {
 	ingPGR, fc, ft := setupIngressTest(t)
 
-	// Create backend Service that the Ingress will route to
-	backendSvc := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
-			Namespace: "default",
-		},
-		Spec: corev1.ServiceSpec{
-			ClusterIP: "10.0.0.1",
-			Ports: []corev1.ServicePort{
-				{
-					Port: 8080,
-				},
-			},
-		},
-	}
-	mustCreate(t, fc, backendSvc)
-
 	// Create test Ingress with both HTTP endpoint and HTTP redirect enabled
 	ing := &networkingv1.Ingress{
 		TypeMeta: metav1.TypeMeta{Kind: "Ingress", APIVersion: "networking.k8s.io/v1"},
@@ -990,6 +956,12 @@ func TestIngressPGReconciler_MultiCluster(t *testing.T) {
 		},
 		Spec: networkingv1.IngressSpec{
 			IngressClassName: new("tailscale"),
+			DefaultBackend: &networkingv1.IngressBackend{
+				Service: &networkingv1.IngressServiceBackend{
+					Name: "test",
+					Port: networkingv1.ServiceBackendPort{Number: 8080},
+				},
+			},
 			TLS: []networkingv1.IngressTLS{
 				{Hosts: []string{"my-svc"}},
 			},
@@ -1314,7 +1286,16 @@ func setupIngressTest(t *testing.T) (*HAIngressReconciler, client.Client, *fakeT
 
 	fc := fake.NewClientBuilder().
 		WithScheme(tsapi.GlobalScheme).
-		WithObjects(tsIngressClass).
+		WithObjects(tsIngressClass, &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test",
+				Namespace: "default",
+			},
+			Spec: corev1.ServiceSpec{
+				ClusterIP: "10.0.0.1",
+				Ports:     []corev1.ServicePort{{Port: 8080}},
+			},
+		}).
 		WithStatusSubresource(&tsapi.ProxyGroup{}).
 		Build()
 
@@ -1342,4 +1323,117 @@ func setupIngressTest(t *testing.T) (*HAIngressReconciler, client.Client, *fakeT
 	}
 
 	return ingPGR, fc, ft
+}
+
+func TestIngressPGReconciler_RulesHostMatching(t *testing.T) {
+	pathTypePrefix := networkingv1.PathTypePrefix
+	makeIng := func(ruleHost string) *networkingv1.Ingress {
+		return &networkingv1.Ingress{
+			TypeMeta: metav1.TypeMeta{Kind: "Ingress", APIVersion: "networking.k8s.io/v1"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-ingress",
+				Namespace: "default",
+				UID:       types.UID("1234-UID"),
+				Annotations: map[string]string{
+					AnnotationProxyGroup: "test-pg",
+				},
+			},
+			Spec: networkingv1.IngressSpec{
+				IngressClassName: new("tailscale"),
+				TLS:              []networkingv1.IngressTLS{{Hosts: []string{"my-app"}}},
+				Rules: []networkingv1.IngressRule{{
+					Host: ruleHost,
+					IngressRuleValue: networkingv1.IngressRuleValue{
+						HTTP: &networkingv1.HTTPIngressRuleValue{
+							Paths: []networkingv1.HTTPIngressPath{{
+								Path:     "/",
+								PathType: &pathTypePrefix,
+								Backend: networkingv1.IngressBackend{
+									Service: &networkingv1.IngressServiceBackend{
+										Name: "test",
+										Port: networkingv1.ServiceBackendPort{Number: 8080},
+									},
+								},
+							}},
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		ruleHost string
+		wantOK   bool
+	}{
+		{name: "short_tls_host_rule_matched", ruleHost: "my-app", wantOK: true},
+		{name: "fqdn_rule_still_matched", ruleHost: "my-app.ts.net", wantOK: true},
+		{name: "all_rules_dropped_no_valid_backends", ruleHost: "wrong-host", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ingPGR, fc, ft := setupIngressTest(t)
+			mustCreate(t, fc, makeIng(tc.ruleHost))
+
+			expectReconciled(t, ingPGR, "default", "test-ingress")
+			if tc.wantOK {
+				populateTLSSecret(t, fc, "test-pg", "my-app.ts.net")
+				expectReconciled(t, ingPGR, "default", "test-ingress")
+			}
+
+			cm := &corev1.ConfigMap{}
+			if err := fc.Get(t.Context(), types.NamespacedName{
+				Name:      "test-pg-ingress-config",
+				Namespace: "operator-ns",
+			}, cm); err != nil {
+				t.Fatalf("getting serve config ConfigMap: %v", err)
+			}
+			var cfg ipn.ServeConfig
+			if err := json.Unmarshal(cm.BinaryData[serveConfigKey], &cfg); err != nil {
+				t.Fatalf("unmarshaling serve config: %v", err)
+			}
+
+			if tc.wantOK {
+				svcCfg := cfg.Services["svc:my-app"]
+				if svcCfg == nil {
+					t.Fatalf("serve config missing svc:my-app")
+				}
+				web := svcCfg.Web[ipn.HostPort("my-app.ts.net:443")]
+				if web == nil || web.Handlers["/"] == nil || web.Handlers["/"].Proxy != "http://10.0.0.1:8080/" {
+					t.Fatalf("unexpected web handlers: %+v", web)
+				}
+				verifyTailscaleService(t, ft, "svc:my-app", []string{"tcp:443"})
+				verifyTailscaledConfig(t, fc, "test-pg", []string{"svc:my-app"})
+				return
+			}
+
+			// Expect Warning NoValidBackends event and no advertised/configured service.
+			rec := ingPGR.recorder.(*record.FakeRecorder)
+			var sawNoValidBackends bool
+			for len(rec.Events) > 0 {
+				if strings.Contains(<-rec.Events, "Warning NoValidBackends") {
+					sawNoValidBackends = true
+				}
+			}
+			if !sawNoValidBackends {
+				t.Errorf("expected Warning NoValidBackends event")
+			}
+			if cfg.Services["svc:my-app"] != nil {
+				t.Errorf("serve config unexpectedly contains svc:my-app: %+v", cfg.Services["svc:my-app"])
+			}
+			if _, err := ft.VIPServices().Get(t.Context(), "svc:my-app"); err == nil {
+				t.Errorf("unexpectedly created VIPService svc:my-app")
+			}
+			sec := &corev1.Secret{}
+			if err := fc.Get(t.Context(), types.NamespacedName{
+				Name:      pgConfigSecretName("test-pg", 0),
+				Namespace: "operator-ns",
+			}, sec); err != nil {
+				t.Fatalf("getting tailscaled config Secret: %v", err)
+			}
+			if got := string(sec.Data[tsoperator.TailscaledConfigFileName(pgMinCapabilityVersion)]); strings.Contains(got, "svc:my-app") {
+				t.Errorf("tailscaled config unexpectedly advertises svc:my-app: %s", got)
+			}
+		})
+	}
 }

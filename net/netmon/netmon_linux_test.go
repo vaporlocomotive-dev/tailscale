@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/jsimonetti/rtnetlink"
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
+	"tailscale.com/tstest"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/eventbus/eventbustest"
 )
@@ -127,6 +129,91 @@ func TestIgnoreDuplicateNEWADDR(t *testing.T) {
 		msg = mustReceive(&c)
 		if _, ok := msg.(*newAddrMessage); !ok {
 			t.Fatalf("want newAddrMessage, got %T %v", msg, msg)
+		}
+	})
+}
+
+func TestRuleDeletedEventWithUIDRange(t *testing.T) {
+	t.Run("rule_message_with_fra_uid_range", func(t *testing.T) {
+		prio := uint32(5210)
+		rm := rtnetlink.RuleMessage{
+			Family: unix.AF_INET,
+			Table:  52,
+			Attributes: &rtnetlink.RuleAttributes{
+				Priority: &prio,
+				UIDRange: &rtnetlink.RuleUIDRange{Start: 10000, End: 19999},
+			},
+		}
+		data, err := rm.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bus := eventbustest.NewBus(t)
+		tw := eventbustest.NewWatcher(t, bus)
+		var logs tstest.MemLogger
+		c := nlConn{
+			logf:         logs.Logf,
+			rulesDeleted: eventbus.Publish[RuleDeleted](bus.Client("test")),
+			buffered: []netlink.Message{{
+				Header: netlink.Header{Type: unix.RTM_DELRULE},
+				Data:   data,
+			}},
+		}
+		if _, err := c.Receive(); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		want := RuleDeleted{Table: 52, Priority: 5210}
+		if err := eventbustest.ExpectExactly(tw, func(got RuleDeleted) error {
+			if got != want {
+				return fmt.Errorf("got %+v, want %+v", got, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if s := logs.String(); strings.Contains(s, "failed to parse netlink message") {
+			t.Errorf("unexpected parse failure log: %s", s)
+		}
+	})
+
+	t.Run("unknown_future_fra_attribute", func(t *testing.T) {
+		hdr := make([]byte, 12)
+		hdr[0] = unix.AF_INET
+		hdr[4] = 52
+		ae := netlink.NewAttributeEncoder()
+		ae.Uint8(25, 1) // unknown FRA_* attribute type
+		ae.Uint32(unix.FRA_PRIORITY, 5210)
+		attrs, err := ae.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bus := eventbustest.NewBus(t)
+		tw := eventbustest.NewWatcher(t, bus)
+		var logs tstest.MemLogger
+		c := nlConn{
+			logf:         logs.Logf,
+			rulesDeleted: eventbus.Publish[RuleDeleted](bus.Client("test")),
+			buffered: []netlink.Message{{
+				Header: netlink.Header{Type: unix.RTM_DELRULE},
+				Data:   append(hdr, attrs...),
+			}},
+		}
+		if _, err := c.Receive(); err != nil {
+			t.Fatalf("Receive: %v", err)
+		}
+		want := RuleDeleted{Table: 52, Priority: 5210}
+		if err := eventbustest.ExpectExactly(tw, func(got RuleDeleted) error {
+			if got != want {
+				return fmt.Errorf("got %+v, want %+v", got, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if s := logs.String(); strings.Contains(s, "failed to parse netlink message") {
+			t.Errorf("unexpected parse failure log: %s", s)
 		}
 	})
 }

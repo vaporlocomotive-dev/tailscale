@@ -6,6 +6,7 @@ package netstack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -279,6 +281,7 @@ func TestShouldHandlePing(t *testing.T) {
 
 			impl := makeNetstack(t, func(impl *Impl) {
 				impl.ProcessSubnets = subnets
+				impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 			})
 
 			pingDst, ok := impl.shouldHandlePing(pkt)
@@ -982,6 +985,144 @@ func TestTCPForwardLimits_PerClient(t *testing.T) {
 	}
 }
 
+func TestTCPForwardLimits_PerClientRetrySameTuple(t *testing.T) {
+	maxInFlightConnectionAttemptsForTest.Store(2)
+	t.Cleanup(func() { maxInFlightConnectionAttemptsForTest.Store(0) })
+	maxInFlightConnectionAttemptsPerClientForTest.Store(1)
+	t.Cleanup(func() { maxInFlightConnectionAttemptsPerClientForTest.Store(0) })
+
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.ProcessSubnets = true
+	})
+
+	firstDialed := make(chan struct{}, 1)
+	retriedDialed := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+	impl.forwardDialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if calls.Add(1) == 1 {
+			select {
+			case firstDialed <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("dial canceled")
+		}
+		select {
+		case retriedDialed <- struct{}{}:
+		default:
+		}
+		return nil, errors.New("dial canceled")
+	}
+
+	prefs := ipn.NewPrefs()
+	prefs.AdvertiseRoutes = []netip.Prefix{
+		netip.MustParsePrefix("192.0.2.0/24"),
+	}
+	impl.lb.Start(ipn.Options{
+		UpdatePrefs: prefs,
+	})
+	impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+
+	client := netip.MustParseAddr("100.101.102.103")
+	destAddr := netip.MustParseAddr("192.0.2.1")
+
+	injectSYN := func(sport uint16) {
+		t.Helper()
+		pkt := tcp4syn(t, client, destAddr, sport, 4567)
+		var parsed packet.Parsed
+		parsed.Decode(pkt)
+		if resp, _ := impl.injectInbound(&parsed, impl.tundev, nil); resp != filter.DropSilently {
+			t.Fatalf("got filter outcome %v, want filter.DropSilently", resp)
+		}
+	}
+
+	// 1. First connection holds the single per-client in-flight slot.
+	injectSYN(1234)
+	select {
+	case <-firstDialed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first dial")
+	}
+
+	// 2. Second 4-tuple hits per-client limit and must not remain in packetsInFlight.
+	injectSYN(1235)
+	impl.mu.Lock()
+	nPackets := len(impl.packetsInFlight)
+	inFlight := impl.connsInFlightByClient[client]
+	impl.mu.Unlock()
+	if nPackets != 1 {
+		t.Fatalf("packetsInFlight len = %d, want 1", nPackets)
+	}
+	if inFlight != 1 {
+		t.Fatalf("connsInFlightByClient[%v] = %d, want 1", client, inFlight)
+	}
+
+	// 3. Release the first dial and wait for all tracking state to drain.
+	close(releaseFirst)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		impl.mu.Lock()
+		nClient := len(impl.connsInFlightByClient)
+		nPkt := len(impl.packetsInFlight)
+		nSubnet := len(impl.connsOpenBySubnetIP)
+		impl.mu.Unlock()
+		if nClient == 0 && nPkt == 0 && nSubnet == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out draining state: clients=%d packets=%d subnets=%d", nClient, nPkt, nSubnet)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 4. Retrying the exact same dropped 4-tuple must succeed.
+	injectSYN(1235)
+	select {
+	case <-retriedDialed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("retried SYN with same 4-tuple was dropped (leaked packetsInFlight entry)")
+	}
+}
+
+func TestWrapTCPProtocolHandlerUnhandledCleanup(t *testing.T) {
+	impl := makeNetstack(t, nil)
+	impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+
+	handler := impl.wrapTCPProtocolHandler(func(stack.TransportEndpointID, *stack.PacketBuffer) bool {
+		return false
+	})
+
+	tei := stack.TransportEndpointID{
+		LocalAddress:  tcpip.AddrFrom4([4]byte{192, 0, 2, 55}),
+		LocalPort:     80,
+		RemoteAddress: tcpip.AddrFrom4([4]byte{100, 101, 102, 103}),
+		RemotePort:    54321,
+	}
+	if handler(tei, nil) {
+		t.Fatal("handler = true, want false")
+	}
+
+	impl.mu.Lock()
+	nPackets := len(impl.packetsInFlight)
+	nClients := len(impl.connsInFlightByClient)
+	nSubnets := len(impl.connsOpenBySubnetIP)
+	impl.mu.Unlock()
+	if nPackets != 0 || nClients != 0 || nSubnets != 0 {
+		t.Fatalf("leaked tracking state: packets=%d clients=%d subnets=%d", nPackets, nClients, nSubnets)
+	}
+
+	subnetIP := netip.MustParseAddr("192.0.2.55")
+	for _, pa := range impl.ipstack.AllAddresses()[nicID] {
+		if netaddrIPFromNetstackIP(pa.AddressWithPrefix.Address) == subnetIP {
+			t.Fatalf("subnet address %v remained registered on netstack NIC", subnetIP)
+		}
+	}
+}
+
 // TestEnableRACKKnob verifies that RACK remains enabled by default and that
 // TS_NETSTACK_ENABLE_RACK must be explicitly false to disable it.
 func TestEnableRACKKnob(t *testing.T) {
@@ -1460,6 +1601,7 @@ func TestShouldHandlePingViaHostScoped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			impl := makeNetstack(t, func(impl *Impl) {
 				impl.ProcessSubnets = true
+				impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 			})
 			dst := mustVia99(t, tc.v4)
 			pingDst, ok := impl.shouldHandlePing(pingPkt(dst))
@@ -1500,6 +1642,7 @@ func TestAcceptTCPViaHostScoped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			impl := makeNetstack(t, func(impl *Impl) {
 				impl.ProcessSubnets = true
+				impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
 			})
 			// Advertise the via prefix so ShouldHandleViaIP accepts the dst
 			prefs := ipn.NewPrefs()
@@ -1600,6 +1743,204 @@ func TestForwardUDPViaHostScoped(t *testing.T) {
 			t.Errorf("after UDP to %v: client endpoint Read = %v, want ErrClosedForReceive", dst, rerr)
 		}
 	}
+}
+
+func TestAcceptTCPViaSubnetAddressAccounting(t *testing.T) {
+	viaPrefix := netip.MustParsePrefix("fd7a:115c:a1e0:b1a:0:63::/96") // site 99
+
+	impl := makeNetstack(t, func(impl *Impl) {
+		impl.ProcessSubnets = true
+	})
+	prefs := ipn.NewPrefs()
+	prefs.AdvertiseRoutes = []netip.Prefix{viaPrefix}
+	impl.lb.Start(ipn.Options{UpdatePrefs: prefs})
+	impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+	impl.forwardDialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+		return nil, errors.New("dial failed")
+	}
+
+	hasNICAddr := func(ip netip.Addr) bool {
+		for _, pa := range impl.ipstack.AllAddresses()[nicID] {
+			if netaddrIPFromNetstackIP(pa.AddressWithPrefix.Address) == ip {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Seed an active native IPv4 subnet connection so 4via6 cleanup cannot disturb it.
+	nativeV4 := netip.MustParseAddr("10.0.0.1")
+	impl.addSubnetAddress(nativeV4)
+	t.Cleanup(func() { impl.removeSubnetAddress(nativeV4) })
+
+	client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
+	for i, dstV4 := range []string{"127.0.0.1", "10.0.0.1"} {
+		viaIP := mustVia99(t, dstV4)
+		pkt := tcp6syn(t, client, viaIP, uint16(2000+i), 80)
+		var parsed packet.Parsed
+		parsed.Decode(pkt)
+
+		if resp, _ := impl.injectInbound(&parsed, impl.tundev, nil); resp != filter.DropSilently {
+			t.Fatalf("inject %v: got %v, want DropSilently", viaIP, resp)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			impl.mu.Lock()
+			n := impl.connsInFlightByClient[client]
+			impl.mu.Unlock()
+			if n == 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for acceptTCP to finish %v", viaIP)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		impl.mu.Lock()
+		viaCount, viaPresent := impl.connsOpenBySubnetIP[viaIP]
+		v4Count, v4Present := impl.connsOpenBySubnetIP[netip.MustParseAddr(dstV4)]
+		impl.mu.Unlock()
+
+		if viaPresent {
+			t.Errorf("dst %s: via IP %v leaked in connsOpenBySubnetIP (count=%d)", dstV4, viaIP, viaCount)
+		}
+		if hasNICAddr(viaIP) {
+			t.Errorf("dst %s: via IP %v leaked on netstack NIC", dstV4, viaIP)
+		}
+		if dstV4 == "10.0.0.1" {
+			if !v4Present || v4Count != 1 {
+				t.Errorf("native 10.0.0.1 count = %d (present=%v), want 1", v4Count, v4Present)
+			}
+			if !hasNICAddr(nativeV4) {
+				t.Errorf("native 10.0.0.1 was wrongly removed from netstack NIC")
+			}
+		} else if v4Present {
+			t.Errorf("unmapped %s appeared in connsOpenBySubnetIP (count=%d)", dstV4, v4Count)
+		}
+	}
+}
+
+func TestForwardUDPSubnetAddressAccounting(t *testing.T) {
+	hasNICAddr := func(impl *Impl, ip netip.Addr) bool {
+		for _, pa := range impl.ipstack.AllAddresses()[nicID] {
+			if netaddrIPFromNetstackIP(pa.AddressWithPrefix.Address) == ip {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("local_ip_no_underflow", func(t *testing.T) {
+		localIP := netip.MustParseAddr("100.64.1.2")
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.atomicIsLocalIPFunc.Store(func(addr netip.Addr) bool {
+				return addr == localIP
+			})
+		})
+
+		var wq waiter.Queue
+		ep, err := impl.ipstack.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+		if err != nil {
+			t.Fatalf("NewEndpoint: %v", err)
+		}
+		conn := gonet.NewUDPConn(&wq, ep)
+
+		done := make(chan struct{})
+		go func() {
+			impl.forwardUDP(conn, netip.AddrPortFrom(netip.MustParseAddr("100.64.1.3"), 0), netip.AddrPortFrom(localIP, 12345))
+			close(done)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(30 * time.Millisecond):
+		}
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for forwardUDP to return")
+		}
+
+		impl.mu.Lock()
+		n, present := impl.connsOpenBySubnetIP[localIP]
+		impl.mu.Unlock()
+		if present {
+			t.Fatalf("connsOpenBySubnetIP[%v] = %d (present), want absent", localIP, n)
+		}
+	})
+
+	t.Run("subnet_ip_removed_on_close", func(t *testing.T) {
+		subnetIP := netip.MustParseAddr("192.0.2.10")
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+		})
+		impl.addSubnetAddress(subnetIP)
+
+		var wq waiter.Queue
+		ep, err := impl.ipstack.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+		if err != nil {
+			t.Fatalf("NewEndpoint: %v", err)
+		}
+		conn := gonet.NewUDPConn(&wq, ep)
+
+		done := make(chan struct{})
+		go func() {
+			impl.forwardUDP(conn, netip.AddrPortFrom(netip.MustParseAddr("100.64.1.3"), 0), netip.AddrPortFrom(subnetIP, 12345))
+			close(done)
+		}()
+
+		conn.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for forwardUDP to clean up subnet IP")
+		}
+
+		impl.mu.Lock()
+		n, present := impl.connsOpenBySubnetIP[subnetIP]
+		impl.mu.Unlock()
+		if present {
+			t.Fatalf("connsOpenBySubnetIP[%v] = %d (present), want absent", subnetIP, n)
+		}
+		if hasNICAddr(impl, subnetIP) {
+			t.Fatalf("subnet IP %v remained on netstack NIC", subnetIP)
+		}
+	})
+
+	t.Run("via_host_scoped_drop_removes_via_ip", func(t *testing.T) {
+		viaIP := mustVia99(t, "127.0.0.1")
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.atomicIsLocalIPFunc.Store(looksLikeATailscaleSelfAddress)
+		})
+		impl.addSubnetAddress(viaIP)
+
+		var wq waiter.Queue
+		ep, err := impl.ipstack.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+		if err != nil {
+			t.Fatalf("NewEndpoint: %v", err)
+		}
+		conn := gonet.NewUDPConn(&wq, ep)
+
+		client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
+		impl.forwardUDP(conn, netip.AddrPortFrom(client, 1000), netip.AddrPortFrom(viaIP, 80))
+
+		impl.mu.Lock()
+		viaCount, viaPresent := impl.connsOpenBySubnetIP[viaIP]
+		_, v4Present := impl.connsOpenBySubnetIP[netip.MustParseAddr("127.0.0.1")]
+		impl.mu.Unlock()
+		if viaPresent {
+			t.Fatalf("connsOpenBySubnetIP[%v] = %d (present), want absent", viaIP, viaCount)
+		}
+		if v4Present {
+			t.Fatal("unmapped 127.0.0.1 appeared in connsOpenBySubnetIP")
+		}
+		if hasNICAddr(impl, viaIP) {
+			t.Fatalf("via IP %v remained on netstack NIC", viaIP)
+		}
+	})
 }
 
 func TestShouldSendToHost(t *testing.T) {
@@ -2335,4 +2676,73 @@ func TestReloadConfigUpdatesActiveVIPServices(t *testing.T) {
 	if got := active(); len(got) != 0 {
 		t.Errorf("after withdrawing all services, active services = %v; want none", got)
 	}
+}
+
+func TestAcceptTCPLocalIPOverlappingViaRange(t *testing.T) {
+	t.Run("local_tcp_overlapping_via_range", func(t *testing.T) {
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.ProcessLocalIPs = true
+		})
+		localViaIP := mustVia99(t, "127.0.0.1")
+		impl.atomicIsLocalIPFunc.Store(func(ip netip.Addr) bool { return ip == localViaIP })
+		pa := tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddrFromSlice(localViaIP.AsSlice()).WithPrefix(),
+		}
+		if err := impl.ipstack.AddProtocolAddress(nicID, pa, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress: %v", err)
+		}
+
+		gotDst := make(chan netip.AddrPort, 1)
+		impl.GetTCPHandlerForFlow = func(src, dst netip.AddrPort) (func(net.Conn), bool) {
+			gotDst <- dst
+			return func(c net.Conn) { c.Close() }, true
+		}
+
+		client := tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103"))
+		pkt := tcp6syn(t, client, localViaIP, 43210, 8080)
+		var parsed packet.Parsed
+		parsed.Decode(pkt)
+		if resp, _ := impl.injectInbound(&parsed, impl.tundev, nil); resp != filter.DropSilently {
+			t.Fatalf("injectInbound got %v, want DropSilently", resp)
+		}
+
+		select {
+		case dst := <-gotDst:
+			if want := netip.AddrPortFrom(localViaIP, 8080); dst != want {
+				t.Fatalf("handler dst = %v, want %v", dst, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for local TCP handler on 4via6-overlapping local address")
+		}
+	})
+
+	t.Run("local_ping_overlapping_via_range", func(t *testing.T) {
+		viaPrefix := netip.MustParsePrefix("fd7a:115c:a1e0:b1a:0:63::/96") // site 99
+		localViaIP := mustVia99(t, "10.0.0.1")
+
+		impl := makeNetstack(t, func(impl *Impl) {
+			impl.ProcessSubnets = true
+		})
+		prefs := ipn.NewPrefs()
+		prefs.AdvertiseRoutes = []netip.Prefix{viaPrefix}
+		impl.lb.Start(ipn.Options{UpdatePrefs: prefs})
+		impl.atomicIsLocalIPFunc.Store(func(ip netip.Addr) bool { return ip == localViaIP })
+
+		icmph := packet.ICMP6Header{
+			IP6Header: packet.IP6Header{
+				IPProto: ipproto.ICMPv6,
+				Src:     tsaddr.Tailscale4To6(netip.MustParseAddr("100.101.102.103")),
+				Dst:     localViaIP,
+			},
+			Type: packet.ICMP6EchoRequest,
+			Code: packet.ICMP6NoCode,
+		}
+		_, payload := packet.ICMPEchoPayload(nil)
+		var parsed packet.Parsed
+		parsed.Decode(packet.Generate(icmph, payload))
+		if pingIP, ok := impl.shouldHandlePing(&parsed); ok {
+			t.Fatalf("shouldHandlePing returned (%v, true) for local IP overlapping 4via6 range; want false", pingIP)
+		}
+	})
 }

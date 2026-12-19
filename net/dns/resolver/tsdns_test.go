@@ -2629,3 +2629,28 @@ func TestQueryLocal(t *testing.T) {
 		t.Fatalf("QueryLocal(non-local) = (%v, %v, %v), want nil, false, nil", resp, ok, err)
 	}
 }
+
+func TestHasConfiguredRouteForCaseInsensitive(t *testing.T) {
+	r := newResolver(t)
+	defer r.Close()
+	r.SetConfig(Config{
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"corp.example.com.":  {{Addr: "192.0.2.1"}},
+			"Mixed.Example.Org.": {{Addr: "192.0.2.2"}},
+		},
+	})
+
+	for _, name := range []dnsname.FQDN{
+		"DB.CORP.EXAMPLE.COM.",
+		"db.Corp.Example.Com.",
+		"host.mixed.example.org.",
+		"HOST.MIXED.EXAMPLE.ORG.",
+	} {
+		if !r.HasConfiguredRouteFor(name) {
+			t.Errorf("HasConfiguredRouteFor(%q) = false, want true", name)
+		}
+		if got := r.GetUpstreamResolvers(name); len(got) == 0 {
+			t.Errorf("GetUpstreamResolvers(%q) is empty, want configured resolver", name)
+		}
+	}
+}

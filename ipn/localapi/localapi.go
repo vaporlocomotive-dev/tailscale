@@ -749,7 +749,7 @@ func (h *Handler) reloadConfig(w http.ResponseWriter, r *http.Request) {
 	res.Reloaded = ok
 	if err != nil {
 		res.Err = err.Error()
-		return
+		// Fall through to encode res as JSON; callers expect ReloadConfigResponse.
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(&res)

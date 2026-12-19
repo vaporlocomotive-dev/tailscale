@@ -278,6 +278,7 @@ func (h *Handler) serveDebugDERPRegion(w http.ResponseWriter, r *http.Request) {
 							Nodes:      []*tailcfg.DERPNode{derpNode},
 						}
 					})
+					defer rc.Close()
 					if err := rc.Connect(ctx); err != nil {
 						st.Errors = append(st.Errors, fmt.Sprintf("Error connecting to node %q @ try %d: %v", derpNode.HostName, i, err))
 						return

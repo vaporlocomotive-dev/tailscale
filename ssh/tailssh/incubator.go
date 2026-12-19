@@ -414,6 +414,23 @@ func (ia *incubatorArgs) loadForwardedEnv() error {
 	return nil
 }
 
+// mergeLegacyClientEnv recovers client-derived TERM/LANG/LC_* pairs from
+// environ when launched by an older parent tailscaled that did not pass
+// --env-fd. Each pair is validated with acceptEnvPair, and policy-forwarded
+// pairs already in ia.forwardedEnv take precedence.
+func (ia *incubatorArgs) mergeLegacyClientEnv(environ []string) {
+	if ia.envFD >= 0 {
+		return
+	}
+	var legacy []string
+	for _, kv := range environ {
+		if acceptEnvPair(kv) {
+			legacy = append(legacy, kv)
+		}
+	}
+	ia.forwardedEnv = mergeForwardedEnv(legacy, ia.forwardedEnv)
+}
+
 // forwardedEnviron appends accepted client values to the filtered base environment.
 func (ia *incubatorArgs) forwardedEnviron() []string {
 	return append(ia.rootExecEnviron(), ia.forwardedEnv...)
@@ -480,6 +497,7 @@ func beIncubator(args []string) error {
 	if err := ia.loadForwardedEnv(); err != nil {
 		return err
 	}
+	ia.mergeLegacyClientEnv(os.Environ())
 	if ia.isSFTP && ia.isShell {
 		return fmt.Errorf("--sftp and --shell are mutually exclusive")
 	}

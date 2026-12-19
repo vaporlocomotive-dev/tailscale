@@ -9,8 +9,10 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 
+	"tailscale.com/ipn"
 	"tailscale.com/tstest/deptest"
 	"tailscale.com/tstest/nettest"
 	"tailscale.com/types/key"
@@ -153,4 +155,45 @@ func TestDeps(t *testing.T) {
 			"github.com/studio-b12/gowebdav": "https://github.com/tailscale/tailscale/pull/10631",
 		},
 	}.Check(t)
+}
+
+func TestCheckPrefsError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{name: "error_in_body", body: `{"Error":"boom"}`, wantErr: "boom"},
+		{name: "empty_object", body: `{}`},
+		{name: "empty_body", body: ``},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nw := nettest.GetNetwork(t)
+			ts := nettest.NewHTTPServer(nw, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/localapi/v0/check-prefs" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(tc.body))
+			}))
+			defer ts.Close()
+
+			lc := &Client{
+				Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return nw.Dial(ctx, network, ts.Listener.Addr().String())
+				},
+			}
+			err := lc.CheckPrefs(context.Background(), ipn.NewPrefs())
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("CheckPrefs = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("CheckPrefs = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
 }

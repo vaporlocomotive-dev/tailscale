@@ -51,6 +51,7 @@ func (c *Client) Close() {
 	for p := range pub {
 		p.Close()
 	}
+	c.bus.deleteClient(c)
 	c.stop.Stop()
 }
 

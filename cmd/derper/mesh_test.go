@@ -236,6 +236,11 @@ func TestParseMeshWith(t *testing.T) {
 			input:   "a.example.com/10.0.0.1 10.0.0.2",
 			wantErr: "invalid whitespace",
 		},
+		{
+			name:    "ipv6_zone_in_host",
+			input:   "fe80::1%eth0\n",
+			wantErr: "zone",
+		},
 	}
 
 	for _, tt := range tests {
@@ -384,6 +389,19 @@ func TestDefaultNewClient(t *testing.T) {
 	}
 	mm := newMeshManager(t.Context(), s, t.Logf)
 
+	// parseMeshWith canonicalizes bare IPv6 peers without brackets; they
+	// must still produce a valid client URL.
+	t.Run("ipv6_literal_host", func(t *testing.T) {
+		for _, host := range []string{"2001:db8::1", "fe80::1%eth0", "[2001:db8::1]:8443"} {
+			c, err := mm.defaultNewClient(meshPeer{host: host, dialHost: host}, t.Logf)
+			if err != nil {
+				t.Errorf("defaultNewClient(%q): %v", host, err)
+				continue
+			}
+			c.Close()
+		}
+	})
+
 	t.Run("same_host_and_dial_host", func(t *testing.T) {
 		c, err := mm.defaultNewClient(meshPeer{
 			host:     "derp1.example.com",
@@ -450,6 +468,23 @@ func TestDefaultNewClient(t *testing.T) {
 			t.Errorf("server observed TLS SNI = %q; want %q", got, sniHost)
 		}
 	})
+}
+
+func TestMeshManagerReconcileIPv6LiteralHost(t *testing.T) {
+	s := derpserver.New(key.NewNode(), t.Logf)
+	defer s.Close()
+	if err := s.SetMeshKey(testMeshKey); err != nil {
+		t.Fatal(err)
+	}
+	peers, err := parseMeshWith("2001:db8::1\n")
+	if err != nil {
+		t.Fatalf("parseMeshWith: %v", err)
+	}
+	mm := newMeshManager(t.Context(), s, t.Logf)
+	defer mm.Close()
+	if err := mm.Reconcile(peers); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
 }
 
 type testDERPNode struct {

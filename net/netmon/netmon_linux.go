@@ -6,6 +6,7 @@
 package netmon
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"time"
@@ -243,18 +244,20 @@ func (c *nlConn) Receive() (message, error) {
 	case unix.RTM_DELRULE:
 		// For https://github.com/tailscale/tailscale/issues/1591 where
 		// systemd-networkd deletes our rules.
-		var rmsg rtnetlink.RouteMessage
+		var rmsg rtnetlink.RuleMessage
+		var rd RuleDeleted
 		err := rmsg.UnmarshalBinary(msg.Data)
-		if err != nil {
-			c.logf("ip rule deleted; failed to parse netlink message: %v", err)
-		} else {
+		if err == nil {
+			rd.Table = rmsg.Table
+			if rmsg.Attributes != nil && rmsg.Attributes.Priority != nil {
+				rd.Priority = *rmsg.Attributes.Priority
+			}
 			c.logf("ip rule deleted: %+v", rmsg)
-			// On `ip -4 rule del pref 5210 table main`, logs:
-			// monitor: ip rule deleted: {Family:2 DstLength:0 SrcLength:0 Tos:0 Table:254 Protocol:0 Scope:0 Type:1 Flags:0 Attributes:{Dst:<nil> Src:<nil> Gateway:<nil> OutIface:0 Priority:5210 Table:254 Mark:4294967295 Expires:<nil> Metrics:<nil> Multipath:[]}}
-		}
-		rd := RuleDeleted{
-			Table:    rmsg.Table,
-			Priority: rmsg.Attributes.Priority,
+		} else if parsed, perr := parseRuleDeleted(msg.Data); perr == nil {
+			rd = parsed
+			c.logf("ip rule deleted: table=%d priority=%d", rd.Table, rd.Priority)
+		} else {
+			c.logf("ip rule deleted; failed to parse netlink message: %v", err)
 		}
 		c.rulesDeleted.Publish(rd)
 		if debugNetlinkMessages() {
@@ -269,6 +272,28 @@ func (c *nlConn) Receive() (message, error) {
 		c.logf("unhandled netlink msg type %+v, %q", msg.Header, msg.Data)
 		return unspecifiedMessage{}, nil
 	}
+}
+
+func parseRuleDeleted(data []byte) (RuleDeleted, error) {
+	if len(data) < 12 {
+		return RuleDeleted{}, errors.New("short fib_rule_hdr")
+	}
+	rd := RuleDeleted{Table: data[4]}
+	if len(data) > 12 {
+		ad, err := netlink.NewAttributeDecoder(data[12:])
+		if err != nil {
+			return rd, err
+		}
+		for ad.Next() {
+			if ad.Type() == unix.FRA_PRIORITY {
+				rd.Priority = ad.Uint32()
+			}
+		}
+		if err := ad.Err(); err != nil {
+			return rd, err
+		}
+	}
+	return rd, nil
 }
 
 func netaddrIP(std net.IP) netip.Addr {

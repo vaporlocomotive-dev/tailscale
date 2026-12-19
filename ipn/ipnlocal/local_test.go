@@ -51,6 +51,7 @@ import (
 	"tailscale.com/ipn/ipnlocal/netmapcache"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
+	"tailscale.com/net/dns"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
 	"tailscale.com/net/tsaddr"
@@ -6276,6 +6277,18 @@ func TestDriveManageShares(t *testing.T) {
 			},
 		},
 		{
+			name: "rename_normalizes_old_name",
+			existing: []*drive.Share{
+				{Name: "a"},
+				{Name: "b"},
+			},
+			rename: [2]string{"  A  ", "  C  "},
+			expect: []*drive.Share{
+				{Name: "b"},
+				{Name: "c"},
+			},
+		},
+		{
 			name: "rename_not_exist",
 			existing: []*drive.Share{
 				{Name: "a"},
@@ -11583,5 +11596,276 @@ func TestEnableSSHRequiresAdminOnWindows(t *testing.T) {
 				t.Errorf("err = %v; want error: %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestStatusIncludesDeltaUserProfiles(t *testing.T) {
+	b := newTestLocalBackend(t)
+	selfKey := key.NewNode().Public()
+	peer2Key := key.NewNode().Public()
+
+	nm := &netmap.NetworkMap{
+		SelfNode: (&tailcfg.Node{
+			ID:        1,
+			Key:       selfKey,
+			User:      1,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}).View(),
+		UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+			1: (&tailcfg.UserProfile{
+				ID:          1,
+				LoginName:   "alice@example.com",
+				DisplayName: "Alice",
+			}).View(),
+		},
+	}
+	b.currentNode().SetNetMap(nm)
+
+	if ok := b.UpdateUserProfiles(map[tailcfg.UserID]tailcfg.UserProfileView{
+		1: (&tailcfg.UserProfile{
+			ID:          1,
+			LoginName:   "alice@example.com",
+			DisplayName: "Alice Updated",
+		}).View(),
+		2: (&tailcfg.UserProfile{
+			ID:          2,
+			LoginName:   "bob@example.com",
+			DisplayName: "Bob",
+		}).View(),
+	}); !ok {
+		t.Fatal("UpdateUserProfiles returned false")
+	}
+
+	peer2 := &tailcfg.Node{
+		ID:        2,
+		Key:       peer2Key,
+		User:      2,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+	}
+	if _, handled := b.currentNode().UpdateNetmapDelta([]netmap.NodeMutation{
+		netmap.NodeMutationUpsert{Node: peer2.View()},
+	}); !handled {
+		t.Fatal("UpdateNetmapDelta did not handle peer upsert")
+	}
+
+	st := b.Status()
+	ps, ok := st.Peer[peer2Key]
+	if !ok {
+		t.Fatal("peer2 missing from Status.Peer")
+	}
+	if ps.UserID != 2 {
+		t.Errorf("peer2.UserID = %v, want 2", ps.UserID)
+	}
+	if got := st.User[2].LoginName; got != "bob@example.com" {
+		t.Errorf("Status.User[2].LoginName = %q, want bob@example.com", got)
+	}
+	if got := st.User[1].DisplayName; got != "Alice Updated" {
+		t.Errorf("Status.User[1].DisplayName = %q, want Alice Updated", got)
+	}
+
+	stNoPeers := b.StatusWithoutPeers()
+	if got := stNoPeers.User[1].DisplayName; got != "Alice Updated" {
+		t.Errorf("StatusWithoutPeers.User[1].DisplayName = %q, want Alice Updated", got)
+	}
+}
+
+func TestQueryDNSMagicDNSDoesNotReportSplitResolvers(t *testing.T) {
+	b := newTestLocalBackend(t)
+	dm := b.sys.DNSManager.Get()
+	if err := dm.Set(dns.Config{
+		AcceptDNS: true,
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"node.tailnet.ts.net.": {netip.MustParseAddr("100.64.0.1")},
+		},
+		Routes: map[dnsname.FQDN][]*dnstype.Resolver{
+			"tailnet.ts.net.":         nil,
+			"node.tailnet.ts.net.":    {{Addr: "100.1.2.3"}},
+			"missing.tailnet.ts.net.": {{Addr: "100.1.2.3"}},
+		},
+	}); err != nil {
+		t.Fatalf("dm.Set: %v", err)
+	}
+
+	res, rrs, err := b.QueryDNS(context.Background(), "node.tailnet.ts.net.", dnsmessage.TypeA)
+	if err != nil {
+		t.Fatalf("QueryDNS(node): %v", err)
+	}
+	var p dnsmessage.Parser
+	hdr, err := p.Start(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.RCode != dnsmessage.RCodeSuccess {
+		t.Fatalf("QueryDNS(node) RCode = %v, want RCodeSuccess", hdr.RCode)
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	ah, err := p.AnswerHeader()
+	if err != nil || ah.Type != dnsmessage.TypeA {
+		t.Fatalf("QueryDNS(node) AnswerHeader = (%+v, %v), want TypeA", ah, err)
+	}
+	a, err := p.AResource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := netip.AddrFrom4(a.A); got != netip.MustParseAddr("100.64.0.1") {
+		t.Fatalf("QueryDNS(node) A = %v, want 100.64.0.1", got)
+	}
+	if len(rrs) != 0 {
+		t.Errorf("QueryDNS(node) returned resolvers %+v for MagicDNS answer; want none", rrs)
+	}
+
+	res, rrs, err = b.QueryDNS(context.Background(), "missing.tailnet.ts.net.", dnsmessage.TypeA)
+	if err != nil {
+		t.Fatalf("QueryDNS(missing): %v", err)
+	}
+	hdr, err = p.Start(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hdr.RCode != dnsmessage.RCodeNameError {
+		t.Fatalf("QueryDNS(missing) RCode = %v, want RCodeNameError", hdr.RCode)
+	}
+	if len(rrs) != 0 {
+		t.Errorf("QueryDNS(missing) returned resolvers %+v for MagicDNS NXDOMAIN; want none", rrs)
+	}
+}
+
+func TestImplicitProfileMergeRebindsControlClientExtensions(t *testing.T) {
+	b := newTestLocalBackend(t)
+
+	var ccMu sync.Mutex
+	var shutdowns []func()
+	b.ForTest().SetControlClientGetter(func(opts controlclient.Options) (controlclient.Client, error) {
+		cc := newClient(t, opts)
+		ccMu.Lock()
+		shutdowns = append(shutdowns, opts.Shutdown)
+		ccMu.Unlock()
+		return cc, nil
+	})
+
+	type profileEvent struct {
+		id       ipn.ProfileID
+		sameNode bool
+	}
+	type binding struct {
+		cc        controlclient.Client
+		profileID ipn.ProfileID
+		cleaned   atomic.Int32
+	}
+
+	var mu sync.Mutex
+	var profileEvents []profileEvent
+	var bindings []*binding
+	b.extHost.Hooks().ProfileStateChange.Add(func(p ipn.LoginProfileView, _ ipn.PrefsView, sameNode bool) {
+		mu.Lock()
+		profileEvents = append(profileEvents, profileEvent{id: p.ID(), sameNode: sameNode})
+		mu.Unlock()
+	})
+	b.extHost.Hooks().NewControlClient.Add(func(cc controlclient.Client, p ipn.LoginProfileView) func() {
+		bind := &binding{cc: cc, profileID: p.ID()}
+		mu.Lock()
+		bindings = append(bindings, bind)
+		mu.Unlock()
+		return func() {
+			bind.cleaned.Add(1)
+		}
+	})
+
+	// Create and persist profileA.
+	profileAPersist := persist.Persist{
+		PrivateNodeKey: key.NewNode(),
+		NodeID:         "nodeA",
+		UserProfile: tailcfg.UserProfile{
+			ID:        1,
+			LoginName: "alice@example.com",
+		},
+	}
+	if err := b.ForTest().SetPersist(&profileAPersist); err != nil {
+		t.Fatalf("SetPersist(profileA): %v", err)
+	}
+	b.ForTest().SetPrefs(&ipn.Prefs{
+		ControlURL:  ipn.DefaultControlURL,
+		WantRunning: true,
+		Persist:     &profileAPersist,
+	})
+	profileAID := b.CurrentProfile().ID()
+	if profileAID == "" {
+		t.Fatal("expected profileA to have a persisted ID")
+	}
+
+	// Simulate `tailscale login` switching to a new empty profile.
+	// NewProfile calls resetForProfileChangeLocked -> startLocked, which creates
+	// a control client for the empty profile.
+	if err := b.NewProfile(); err != nil {
+		t.Fatalf("NewProfile: %v", err)
+	}
+
+	mu.Lock()
+	if len(bindings) != 1 || bindings[0].profileID != "" {
+		mu.Unlock()
+		t.Fatalf("initial bindings = %+v, want 1 binding for empty profile", bindings)
+	}
+	emptyBind := bindings[0]
+	profileEvents = nil
+	cc := b.cc
+	mu.Unlock()
+
+	// Complete login matching profileA so profileManager implicitly merges.
+	b.SetControlClientStatus(cc, controlclient.Status{
+		LoggedIn: true,
+		Persist:  profileAPersist.View(),
+		NetMap: &netmap.NetworkMap{
+			SelfNode: (&tailcfg.Node{
+				ID:       1,
+				StableID: "nodeA",
+				User:     1,
+			}).View(),
+			UserProfiles: map[tailcfg.UserID]tailcfg.UserProfileView{
+				1: profileAPersist.UserProfile.View(),
+			},
+		},
+	})
+
+	mu.Lock()
+	gotEvents := slices.Clone(profileEvents)
+	gotBindings := slices.Clone(bindings)
+	mu.Unlock()
+
+	if !slices.Contains(gotEvents, profileEvent{id: profileAID, sameNode: false}) {
+		t.Errorf("ProfileStateChange events = %+v, want to contain {id:%q sameNode:false}", gotEvents, profileAID)
+	}
+	if len(gotBindings) != 2 {
+		t.Fatalf("NewControlClient bindings len = %d, want 2 after implicit merge", len(gotBindings))
+	}
+	mergedBind := gotBindings[1]
+	if mergedBind.cc != cc || mergedBind.profileID != profileAID {
+		t.Errorf("merged binding = (cc=%p, profileID=%q), want (cc=%p, profileID=%q)", mergedBind.cc, mergedBind.profileID, cc, profileAID)
+	}
+
+	// Previous binding cleanup runs asynchronously.
+	deadline := time.Now().Add(2 * time.Second)
+	for emptyBind.cleaned.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := emptyBind.cleaned.Load(); got != 1 {
+		t.Errorf("old binding cleanup count = %d, want 1", got)
+	}
+	if got := mergedBind.cleaned.Load(); got != 0 {
+		t.Errorf("merged binding cleanup count before shutdown = %d, want 0", got)
+	}
+
+	// Invoking the control client's Shutdown callback (as Shutdown() does) cleans up only the merged binding.
+	ccMu.Lock()
+	lastShutdown := shutdowns[len(shutdowns)-1]
+	ccMu.Unlock()
+	lastShutdown()
+
+	if got := emptyBind.cleaned.Load(); got != 1 {
+		t.Errorf("old binding cleanup count after shutdown = %d, want 1", got)
+	}
+	if got := mergedBind.cleaned.Load(); got != 1 {
+		t.Errorf("merged binding cleanup count after shutdown = %d, want 1", got)
 	}
 }

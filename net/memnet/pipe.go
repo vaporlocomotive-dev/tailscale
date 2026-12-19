@@ -48,24 +48,33 @@ func NewPipe(name string, maxBuf int) *Pipe {
 func (p *Pipe) readOrBlock(b []byte) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.readTimeout.IsZero() && !time.Now().Before(p.readTimeout) {
-		return 0, os.ErrDeadlineExceeded
-	}
-	if p.blocked {
-		p.cnd.Wait()
-		return 0, nil
-	}
-
-	n, err := p.buf.Read(b)
-	// err will either be nil or io.EOF.
-	if err == io.EOF {
-		if p.closed {
-			return n, err
+	for {
+		if !p.readTimeout.IsZero() && !time.Now().Before(p.readTimeout) {
+			return 0, os.ErrDeadlineExceeded
 		}
-		// Wait for something to change.
-		p.cnd.Wait()
+		if p.blocked {
+			p.cnd.Wait()
+			continue
+		}
+		if len(b) == 0 {
+			if p.buf.Len() == 0 && p.closed {
+				return 0, io.EOF
+			}
+			return 0, nil
+		}
+		n, err := p.buf.Read(b)
+		// err will either be nil or io.EOF.
+		if err == io.EOF {
+			if p.closed {
+				return n, err
+			}
+			// Wait for something to change.
+			p.cnd.Wait()
+			continue
+		}
+		p.cnd.Broadcast()
+		return n, nil
 	}
-	return n, nil
 }
 
 // Read implements io.Reader.
@@ -78,15 +87,7 @@ func (p *Pipe) Read(b []byte) (n int, err error) {
 			log.Printf("Pipe(%q).Read(%q) n=%d, err=%v", p.name, string(orig[:n]), n, err)
 		}()
 	}
-	for n == 0 {
-		n2, err := p.readOrBlock(b)
-		if err != nil {
-			return n2, err
-		}
-		n += n2
-	}
-	p.cnd.Signal()
-	return n, nil
+	return p.readOrBlock(b)
 }
 
 // writeOrBlock attempts to write to the buffer, if the buffer is full it will
@@ -118,7 +119,7 @@ func (p *Pipe) writeOrBlock(b []byte) (int, error) {
 	}
 
 	p.buf.Write(b[:n])
-	p.cnd.Signal()
+	p.cnd.Broadcast()
 	return n, nil
 }
 
@@ -216,16 +217,13 @@ func (p *Pipe) SetWriteDeadline(t time.Time) error {
 func (p *Pipe) Block() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	closed := p.closed
-	blocked := p.blocked
-	p.blocked = true
-
-	if closed {
+	if p.closed {
 		return fmt.Errorf("memnet.Pipe(%q).Block: closed", p.name)
 	}
-	if blocked {
+	if p.blocked {
 		return fmt.Errorf("memnet.Pipe(%q).Block: already blocked", p.name)
 	}
+	p.blocked = true
 	p.cnd.Broadcast()
 	return nil
 }
@@ -234,16 +232,13 @@ func (p *Pipe) Block() error {
 func (p *Pipe) Unblock() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	closed := p.closed
-	blocked := p.blocked
+	if p.closed {
+		return fmt.Errorf("memnet.Pipe(%q).Unblock: closed", p.name)
+	}
+	if !p.blocked {
+		return fmt.Errorf("memnet.Pipe(%q).Unblock: already unblocked", p.name)
+	}
 	p.blocked = false
-
-	if closed {
-		return fmt.Errorf("memnet.Pipe(%q).Block: closed", p.name)
-	}
-	if !blocked {
-		return fmt.Errorf("memnet.Pipe(%q).Block: already unblocked", p.name)
-	}
 	p.cnd.Broadcast()
 	return nil
 }

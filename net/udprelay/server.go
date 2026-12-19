@@ -374,8 +374,8 @@ const (
 // onlyStaticAddrPorts is true, then dynamic addr:port discovery will be
 // disabled, and only addr:port's set via [Server.SetStaticAddrPorts] will be
 // used. Metrics must be non-nil. knobs may be nil.
-func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics *usermetric.Registry, knobs *controlknobs.Knobs) (s *Server, err error) {
-	s = &Server{
+func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics *usermetric.Registry, knobs *controlknobs.Knobs) (ret *Server, retErr error) {
+	s := &Server{
 		logf:                  logf,
 		disco:                 key.NewDisco(),
 		bindLifetime:          defaultBindLifetime,
@@ -388,13 +388,20 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 		controlKnobs:          knobs,
 	}
 	s.discoPublic = s.disco.Public()
-	s.metrics = registerMetrics(metrics)
 
 	// TODO(creachadair): Find a way to plumb this in during initialization.
 	// As-written, messages published here will not be seen by other components
 	// in a running client.
 	bus := eventbus.New()
 	s.bus = bus
+	defer func() {
+		if retErr != nil {
+			if s.netMon != nil {
+				s.netMon.Close()
+			}
+			bus.Close()
+		}
+	}()
 	netMon, err := netmon.New(s.bus, logf)
 	if err != nil {
 		return nil, err
@@ -418,6 +425,7 @@ func NewServer(logf logger.Logf, port uint16, onlyStaticAddrPorts bool, metrics 
 	if err != nil {
 		return nil, err
 	}
+	s.metrics = registerMetrics(metrics)
 	s.startPacketReaders()
 
 	if !s.onlyStaticAddrPorts {
@@ -467,29 +475,13 @@ func (s *Server) addrDiscoveryLoop() {
 		if err != nil {
 			return nil, err
 		}
-		for _, ip := range ips {
-			if ip.IsValid() {
-				if ip.Is4() {
-					addrPorts.Add(netip.AddrPortFrom(ip, s.uc4Port))
-				} else {
-					addrPorts.Add(netip.AddrPortFrom(ip, s.uc6Port))
-				}
-			}
-		}
+		s.addCandidateIPs(&addrPorts, ips)
 
 		// Get cloud metadata service addresses.
 		// TODO(illotum) Same is done within magicsock, consider caching within cloudInfo
 		cloudIPs, err := s.cloudInfo.GetPublicIPs(ctx)
 		if err == nil { // Not handling the err, GetPublicIPs already printed to log.
-			for _, ip := range cloudIPs {
-				if ip.IsValid() {
-					if ip.Is4() {
-						addrPorts.Add(netip.AddrPortFrom(ip, s.uc4Port))
-					} else {
-						addrPorts.Add(netip.AddrPortFrom(ip, s.uc6Port))
-					}
-				}
-			}
+			s.addCandidateIPs(&addrPorts, cloudIPs)
 		}
 
 		dm := s.getDERPMap()
@@ -541,17 +533,37 @@ func (s *Server) addrDiscoveryLoop() {
 			timer.Reset(tstime.RandomDurationBetween(20*time.Second, 26*time.Second))
 			// TODO(illotum) Pass in context bound to the [s.closeCh] lifetime,
 			// and do not block on getAddrPorts IO.
-			addrPorts, err := getAddrPorts()
-			if err != nil {
-				s.logf("error discovering IP:port candidates: %v", err)
-			}
-			s.mu.Lock()
-			s.dynamicAddrPorts = addrPorts
-			s.mu.Unlock()
+			s.updateDynamicAddrPorts(getAddrPorts)
 		case <-s.closeCh:
 			return
 		}
 	}
+}
+
+func (s *Server) addCandidateIPs(dst *set.Set[netip.AddrPort], ips []netip.Addr) {
+	for _, ip := range ips {
+		if !ip.IsValid() {
+			continue
+		}
+		if ip.Is4() {
+			if s.uc4Port != 0 {
+				dst.Add(netip.AddrPortFrom(ip, s.uc4Port))
+			}
+		} else if s.uc6Port != 0 {
+			dst.Add(netip.AddrPortFrom(ip, s.uc6Port))
+		}
+	}
+}
+
+func (s *Server) updateDynamicAddrPorts(getAddrPorts func() ([]netip.AddrPort, error)) {
+	addrPorts, err := getAddrPorts()
+	if err != nil {
+		s.logf("error discovering IP:port candidates: %v", err)
+		return
+	}
+	s.mu.Lock()
+	s.dynamicAddrPorts = addrPorts
+	s.mu.Unlock()
 }
 
 // This is a compile-time assertion that [singlePacketConn] implements the
@@ -709,6 +721,12 @@ func (s *Server) Close() error {
 		}
 		close(s.closeCh)
 		s.wg.Wait()
+		if s.netMon != nil {
+			s.netMon.Close()
+		}
+		if s.bus != nil {
+			s.bus.Close()
+		}
 		// s.mu must not be held while s.wg.Wait'ing, otherwise we can
 		// deadlock. The goroutines we are waiting on to return can also
 		// acquire s.mu.
@@ -717,8 +735,7 @@ func (s *Server) Close() error {
 		s.serverEndpointByVNI.Clear()
 		clear(s.serverEndpointByDisco)
 		s.closed = true
-		s.bus.Close()
-		deregisterMetrics()
+		s.metrics.deregister()
 	})
 	return nil
 }

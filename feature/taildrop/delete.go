@@ -31,7 +31,7 @@ type fileDeleter struct {
 	queue  list.List
 	byName map[string]*list.Element
 
-	emptySignal chan struct{} // signal that the queue is empty
+	stopWait    chan struct{} // closed when queue becomes empty; guarded by mu
 	group       sync.WaitGroup
 	shutdownCtx context.Context
 	shutdown    context.CancelFunc
@@ -51,7 +51,6 @@ func (d *fileDeleter) Init(m *manager, eventHook func(string)) {
 	d.fs = m.opts.fileOps
 
 	d.byName = make(map[string]*list.Element)
-	d.emptySignal = make(chan struct{})
 	d.shutdownCtx, d.shutdown = context.WithCancel(context.Background())
 
 	// From a cold-start, load the list of partial and deleted files.
@@ -120,25 +119,35 @@ func (d *fileDeleter) Insert(baseName string) {
 		return // already queued for deletion
 	}
 	d.byName[baseName] = d.queue.PushBack(&deleteFile{baseName, d.clock.Now()})
-	if d.queue.Len() == 1 && d.shutdownCtx.Err() == nil {
-		d.group.Go(func() { d.waitAndDelete(deleteDelay) })
+	if d.stopWait == nil && d.queue.Len() > 0 && d.shutdownCtx.Err() == nil {
+		d.startWaitLocked(deleteDelay)
 	}
+}
+
+func (d *fileDeleter) startWaitLocked(wait time.Duration) {
+	stop := make(chan struct{})
+	d.stopWait = stop
+	d.group.Go(func() { d.waitAndDelete(wait, stop) })
 }
 
 // waitAndDelete is an asynchronous deletion goroutine.
 // At most one waitAndDelete routine is ever running at a time.
 // It is not started unless there is at least one file in the queue.
-func (d *fileDeleter) waitAndDelete(wait time.Duration) {
+func (d *fileDeleter) waitAndDelete(wait time.Duration, stop chan struct{}) {
 	tc, ch := d.clock.NewTimer(wait)
 	defer tc.Stop() // cleanup the timer resource if we stop early
 	d.event("start waitAndDelete")
 	defer d.event("end waitAndDelete")
 	select {
 	case <-d.shutdownCtx.Done():
-	case <-d.emptySignal:
+	case <-stop:
 	case now := <-ch:
 		d.mu.Lock()
 		defer d.mu.Unlock()
+		if d.stopWait != stop {
+			return
+		}
+		d.stopWait = nil
 
 		// Iterate over all files to delete, and delete anything old enough.
 		var next *list.Element
@@ -176,26 +185,27 @@ func (d *fileDeleter) waitAndDelete(wait time.Duration) {
 		if d.queue.Len() > 0 && d.shutdownCtx.Err() == nil {
 			file := d.queue.Front().Value.(*deleteFile)
 			retryAfter := deleteDelay - now.Sub(file.inserted)
-			d.group.Go(func() { d.waitAndDelete(retryAfter) })
+			d.startWaitLocked(retryAfter)
 		}
 	}
 }
 
-// Remove dequeues baseName from eventual deletion.
-func (d *fileDeleter) Remove(baseName string) {
+// Remove dequeues baseName from eventual deletion and reports whether it was
+// present in the queue.
+func (d *fileDeleter) Remove(baseName string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if elem := d.byName[baseName]; elem != nil {
 		d.queue.Remove(elem)
 		delete(d.byName, baseName)
-		// Signal to terminate any waitAndDelete goroutines.
-		if d.queue.Len() == 0 {
-			select {
-			case <-d.shutdownCtx.Done():
-			case d.emptySignal <- struct{}{}:
-			}
+		// Signal to terminate any waitAndDelete goroutine.
+		if d.queue.Len() == 0 && d.stopWait != nil {
+			close(d.stopWait)
+			d.stopWait = nil
 		}
+		return true
 	}
+	return false
 }
 
 // Shutdown shuts down the deleter.

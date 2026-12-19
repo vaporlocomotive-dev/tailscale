@@ -30,6 +30,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/persist"
 	"tailscale.com/util/eventbus/eventbustest"
+	"tailscale.com/util/zstdframe"
 )
 
 func TestMapRequestWatchdogTimeoutMetric(t *testing.T) {
@@ -464,4 +465,227 @@ func TestDecodeMsgMaxDecodedSize(t *testing.T) {
 	if !errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 		t.Fatalf("decodeMsg(oversized frame) = %v, want zstd.ErrDecoderSizeExceeded", err)
 	}
+}
+
+func TestDecodeMsgKeepAliveDoesNotAliasReadBuffer(t *testing.T) {
+	kaZ := zstdframe.AppendEncode(nil, []byte(justKeepAliveStr))
+
+	var nonKeepAliveZ []byte
+	for _, candidate := range []string{
+		`{"Node":{"ID":12}}`,
+		`{"Node": {"ID":12}}`,
+		`{"Node":{"ID":123}}`,
+		`{"Node": {"ID": 12}}`,
+	} {
+		z := zstdframe.AppendEncode(nil, []byte(candidate))
+		if len(z) == len(kaZ) {
+			nonKeepAliveZ = z
+			break
+		}
+	}
+	if nonKeepAliveZ == nil {
+		t.Fatalf("failed to construct a non-keep-alive payload matching kaZ len (%d)", len(kaZ))
+	}
+
+	writeFrame := func(dst *bytes.Buffer, frame []byte) {
+		var siz [4]byte
+		binary.LittleEndian.PutUint32(siz[:], uint32(len(frame)))
+		dst.Write(siz[:])
+		dst.Write(frame)
+	}
+
+	var stream bytes.Buffer
+	writeFrame(&stream, kaZ)
+	writeFrame(&stream, nonKeepAliveZ)
+	writeFrame(&stream, kaZ)
+
+	ms := newMapSession(key.NewNode(), nil, nil)
+	var msg []byte
+
+	// 1. Keep-alive sets ms.keepAliveZ cache.
+	var err error
+	msg, err = readMapResponseMessage(&stream, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp1 tailcfg.MapResponse
+	if err := ms.decodeMsg(msg, &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if !resp1.KeepAlive {
+		t.Fatalf("msg 1 KeepAlive = false, want true")
+	}
+	if ms.ztdDecodesForTest != 1 {
+		t.Fatalf("msg 1 ztdDecodesForTest = %d, want 1", ms.ztdDecodesForTest)
+	}
+
+	// 2. Same-length non-keep-alive overwrites the reused read buffer and must decode normally.
+	msg, err = readMapResponseMessage(&stream, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp2 tailcfg.MapResponse
+	if err := ms.decodeMsg(msg, &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.KeepAlive {
+		t.Fatalf("msg 2 KeepAlive = true, want false (non-keep-alive aliased cached keepAliveZ)")
+	}
+	if resp2.Node == nil || resp2.Node.ID != 12 {
+		t.Fatalf("msg 2 Node = %v, want ID 12", resp2.Node)
+	}
+	if ms.ztdDecodesForTest != 2 {
+		t.Fatalf("msg 2 ztdDecodesForTest = %d, want 2", ms.ztdDecodesForTest)
+	}
+
+	// 3. Subsequent keep-alive must still hit the cached fast path without another decode.
+	msg, err = readMapResponseMessage(&stream, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resp3 tailcfg.MapResponse
+	if err := ms.decodeMsg(msg, &resp3); err != nil {
+		t.Fatal(err)
+	}
+	if !resp3.KeepAlive {
+		t.Fatalf("msg 3 KeepAlive = false, want true")
+	}
+	if ms.ztdDecodesForTest != 2 {
+		t.Fatalf("msg 3 ztdDecodesForTest = %d, want 2 (expected keep-alive fast path)", ms.ztdDecodesForTest)
+	}
+}
+
+func TestDoLoginServerKeyCaching(t *testing.T) {
+	newTestDirect := func(t *testing.T, httpRT, noiseRT func(*http.Request) (*http.Response, error)) *Direct {
+		t.Helper()
+		bus := eventbustest.NewBus(t)
+		dialer := tsdial.NewDialer(netmon.NewStatic())
+		dialer.SetBus(bus)
+		t.Cleanup(func() { dialer.Close() })
+
+		machineKey := key.NewMachine()
+		c, err := NewDirect(Options{
+			ServerURL:            "https://control.example",
+			GetMachinePrivateKey: func() (key.MachinePrivate, error) { return machineKey, nil },
+			Persist:              persist.Persist{PrivateNodeKey: key.NewNode()},
+			Hostinfo:             &tailcfg.Hostinfo{BackendLogID: "test-backend-log-id"},
+			HTTPTestClient:       &http.Client{Transport: mapWatchdogRoundTripper(httpRT)},
+			NoiseTestClient:      &http.Client{Transport: mapWatchdogRoundTripper(noiseRT)},
+			HealthTracker:        health.NewTracker(bus),
+			Dialer:               dialer,
+			Bus:                  bus,
+			Logf:                 t.Logf,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+
+	jsonResp := func(status int, v any) (*http.Response, error) {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: status,
+			Body:       io.NopCloser(bytes.NewReader(b)),
+			Header:     make(http.Header),
+		}, nil
+	}
+
+	t.Run("legacy_only_then_noise_recovers", func(t *testing.T) {
+		legacyKey := key.NewMachine().Public()
+		noiseKey := key.NewMachine().Public()
+		keyFetches := 0
+		c := newTestDirect(t,
+			func(r *http.Request) (*http.Response, error) {
+				keyFetches++
+				if keyFetches == 1 {
+					return jsonResp(http.StatusOK, tailcfg.OverTLSPublicKeyResponse{
+						LegacyPublicKey: legacyKey,
+					})
+				}
+				return jsonResp(http.StatusOK, tailcfg.OverTLSPublicKeyResponse{
+					LegacyPublicKey: legacyKey,
+					PublicKey:       noiseKey,
+				})
+			},
+			func(r *http.Request) (*http.Response, error) {
+				return jsonResp(http.StatusOK, tailcfg.RegisterResponse{})
+			},
+		)
+		c.mu.Lock()
+		c.serverNoiseKey = key.MachinePublic{}
+		c.mu.Unlock()
+
+		if _, _, _, err := c.doLogin(t.Context(), loginOpt{}); err == nil || !strings.Contains(err.Error(), "no noise key") {
+			t.Fatalf("first doLogin err = %v, want no noise key error", err)
+		}
+		if _, _, _, err := c.doLogin(t.Context(), loginOpt{}); err != nil {
+			t.Fatalf("second doLogin err = %v, want nil", err)
+		}
+		if keyFetches != 2 {
+			t.Fatalf("keyFetches = %d, want 2", keyFetches)
+		}
+	})
+
+	t.Run("noise_only_cached", func(t *testing.T) {
+		noiseKey := key.NewMachine().Public()
+		keyFetches := 0
+		registerCalls := 0
+		c := newTestDirect(t,
+			func(r *http.Request) (*http.Response, error) {
+				keyFetches++
+				return jsonResp(http.StatusOK, tailcfg.OverTLSPublicKeyResponse{
+					PublicKey: noiseKey,
+				})
+			},
+			func(r *http.Request) (*http.Response, error) {
+				registerCalls++
+				return jsonResp(http.StatusOK, tailcfg.RegisterResponse{})
+			},
+		)
+		c.mu.Lock()
+		c.serverNoiseKey = key.MachinePublic{}
+		c.mu.Unlock()
+
+		if _, _, _, err := c.doLogin(t.Context(), loginOpt{}); err != nil {
+			t.Fatalf("first doLogin err = %v", err)
+		}
+		if _, _, _, err := c.doLogin(t.Context(), loginOpt{}); err != nil {
+			t.Fatalf("second doLogin err = %v", err)
+		}
+		if keyFetches != 1 {
+			t.Fatalf("keyFetches = %d, want 1", keyFetches)
+		}
+		if registerCalls != 2 {
+			t.Fatalf("registerCalls = %d, want 2", registerCalls)
+		}
+	})
+
+	t.Run("noise_test_client_skips_key_fetch", func(t *testing.T) {
+		keyFetches := 0
+		registerCalls := 0
+		c := newTestDirect(t,
+			func(r *http.Request) (*http.Response, error) {
+				keyFetches++
+				return nil, errors.New("unexpected /key fetch when NoiseTestClient is set")
+			},
+			func(r *http.Request) (*http.Response, error) {
+				registerCalls++
+				return jsonResp(http.StatusOK, tailcfg.RegisterResponse{})
+			},
+		)
+		if _, _, _, err := c.doLogin(t.Context(), loginOpt{}); err != nil {
+			t.Fatalf("doLogin err = %v", err)
+		}
+		if keyFetches != 0 {
+			t.Fatalf("keyFetches = %d, want 0", keyFetches)
+		}
+		if registerCalls != 1 {
+			t.Fatalf("registerCalls = %d, want 1", registerCalls)
+		}
+	})
 }

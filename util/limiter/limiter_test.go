@@ -180,6 +180,16 @@ func TestDumpHTMLEmpty(t *testing.T) {
 	new(Limiter[string]).DumpHTML(io.Discard, false) // should not panic
 }
 
+// TestZeroValue verifies the documented behavior that the zero Limiter
+// rejects all requests, rather than panicking with a divide by zero.
+func TestZeroValue(t *testing.T) {
+	var lm Limiter[string]
+	now := time.Now()
+	denied(t, &lm, "foo", 3, now)
+	denied(t, &lm, "foo", 1, now.Add(time.Hour))
+	lm.DumpHTML(io.Discard, false) // should not panic with entries present
+}
+
 func allowed(t *testing.T, limiter *Limiter[string], key string, count int, now time.Time) {
 	t.Helper()
 	for i := range count {

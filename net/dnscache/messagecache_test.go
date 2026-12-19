@@ -280,3 +280,114 @@ type todoAddr struct{}
 
 func (todoAddr) Network() string { return "unused" }
 func (todoAddr) String() string  { return "unused-todoAddr" }
+
+func TestMessageCacheRejectsUncacheableResponses(t *testing.T) {
+	packCustomRes := func(txID uint16, name string, qType dnsmessage.Type, hdr dnsmessage.Header, answers []dnsmessage.Resource) []byte {
+		hdr.ID = txID
+		msg := dnsmessage.Message{
+			Header: hdr,
+			Questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName(name),
+				Type:  qType,
+				Class: dnsmessage.ClassINET,
+			}},
+			Answers: answers,
+		}
+		buf, err := msg.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buf
+	}
+
+	aAns := func(ttl uint32) []dnsmessage.Resource {
+		return []dnsmessage.Resource{{
+			Header: dnsmessage.ResourceHeader{
+				Name:  dnsmessage.MustNewName("foo.com."),
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassINET,
+				TTL:   ttl,
+			},
+			Body: &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}},
+		}}
+	}
+
+	q := makeQ(1, "foo.com.")
+	for _, tc := range []struct {
+		name string
+		res  []byte
+	}{
+		{
+			name: "non_response",
+			res:  q,
+		},
+		{
+			name: "truncated",
+			res:  packCustomRes(1, "foo.com.", dnsmessage.TypeA, dnsmessage.Header{Response: true, Truncated: true}, aAns(10)),
+		},
+		{
+			name: "servfail",
+			res:  packCustomRes(1, "foo.com.", dnsmessage.TypeA, dnsmessage.Header{Response: true, RCode: dnsmessage.RCodeServerFailure}, aAns(10)),
+		},
+		{
+			name: "nxdomain",
+			res:  packCustomRes(1, "foo.com.", dnsmessage.TypeA, dnsmessage.Header{Response: true, RCode: dnsmessage.RCodeNameError}, nil),
+		},
+		{
+			name: "mismatched_qtype",
+			res: packCustomRes(1, "foo.com.", dnsmessage.TypeAAAA, dnsmessage.Header{Response: true}, []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("foo.com."),
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   10,
+				},
+				Body: &dnsmessage.AAAAResource{AAAA: [16]byte{1}},
+			}}),
+		},
+		{
+			name: "empty_answers",
+			res:  packCustomRes(1, "foo.com.", dnsmessage.TypeA, dnsmessage.Header{Response: true}, nil),
+		},
+		{
+			name: "zero_ttl",
+			res:  packCustomRes(1, "foo.com.", dnsmessage.TypeA, dnsmessage.Header{Response: true}, aAns(0)),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := tstest.NewClock(tstest.ClockOpts{Start: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
+			mc := &MessageCache{Clock: clock.Now}
+			mc.SetMaxCacheSize(1)
+
+			// Seed a valid entry for bar.com. so empty_answers verifies no eviction.
+			barQ := makeQ(9, "bar.com.")
+			if err := mc.AddCacheEntry(barQ, makeRes(9, "bar.com.", ttlOpt(10), &dnsmessage.AResource{A: [4]byte{1, 2, 3, 4}})); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := mc.AddCacheEntry(q, tc.res); err == nil {
+				t.Fatalf("AddCacheEntry(%s) succeeded; want error", tc.name)
+			}
+			var out bytes.Buffer
+			if err := mc.ReplyFromCache(&out, q); err != ErrCacheMiss {
+				t.Fatalf("ReplyFromCache(foo.com.) err = %v; want ErrCacheMiss", err)
+			}
+			if err := mc.ReplyFromCache(&out, barQ); err != nil {
+				t.Fatalf("valid bar.com. entry was evicted: %v", err)
+			}
+		})
+	}
+
+	t.Run("exact_expiry_boundary", func(t *testing.T) {
+		clock := tstest.NewClock(tstest.ClockOpts{Start: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
+		mc := &MessageCache{Clock: clock.Now}
+		if err := mc.AddCacheEntry(q, makeRes(1, "foo.com.", ttlOpt(10), &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}})); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(10 * time.Second)
+		var out bytes.Buffer
+		if err := mc.ReplyFromCache(&out, q); err != ErrCacheMiss {
+			t.Fatalf("ReplyFromCache at exact expiry = %v; want ErrCacheMiss", err)
+		}
+	})
+}

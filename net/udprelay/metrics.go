@@ -167,6 +167,17 @@ func (m *metrics) countForwarded(in4, out4 bool, bytes, packets int64) {
 	}
 }
 
+// deregister resets this server's endpoint gauges and clears global
+// clientmetrics registrations.
+func (m *metrics) deregister() {
+	if m != nil {
+		for _, v := range m.endpoints {
+			v.Set(0)
+		}
+	}
+	deregisterMetrics()
+}
+
 // deregisterMetrics clears clientmetrics counters and resets gauges to zero.
 func deregisterMetrics() {
 	cMetricForwarded44Packets.UnregisterAll()

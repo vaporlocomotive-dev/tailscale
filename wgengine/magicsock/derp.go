@@ -22,7 +22,6 @@ import (
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/net/dnscache"
 	"tailscale.com/net/netcheck"
-	"tailscale.com/net/tsaddr"
 	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime/mono"
@@ -913,6 +912,16 @@ func (c *Conn) DebugBreakDERPConns() error {
 	return nil
 }
 
+func hasLocalIP(okayLocalIPs []netip.Prefix, ip netip.Addr) bool {
+	ip = ip.Unmap()
+	for _, p := range okayLocalIPs {
+		if p.Addr().Unmap() == ip {
+			return true
+		}
+	}
+	return false
+}
+
 // maybeCloseDERPsOnRebind, in response to a rebind, closes all
 // DERP connections that don't have a local address in okayLocalIPs
 // and pings all those that do.
@@ -925,7 +934,10 @@ func (c *Conn) maybeCloseDERPsOnRebind(okayLocalIPs []netip.Prefix) {
 			c.closeOrReconnectDERPLocked(regionID, "rebind-no-localaddr")
 			continue
 		}
-		if !tsaddr.PrefixesContainsIP(okayLocalIPs, la.Addr()) {
+		// A DERP connection over WebSocket (feature/derpwebsocket) can't
+		// report its local address. Ping it below instead of closing it
+		// on every rebind.
+		if la.IsValid() && !hasLocalIP(okayLocalIPs, la.Addr()) {
 			c.closeOrReconnectDERPLocked(regionID, "rebind-default-route-change")
 			continue
 		}

@@ -24,6 +24,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
 	"tailscale.com/types/opt"
+	"tailscale.com/types/views"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/must"
 	"tailscale.com/util/set"
@@ -1312,4 +1313,74 @@ func TestResendTransitIPMappingConcurrent(t *testing.T) {
 		}
 	})
 	wg.Wait()
+}
+
+// TestExpiredAssignmentReleasesConnectorTransitIP checks that when an expired
+// assignment is reclaimed and its Transit IP is reissued for a different
+// connector, the old connector stops claiming that Transit IP in its WireGuard
+// allowed IPs, and a late registration for the expired assignment is refused.
+func TestExpiredAssignmentReleasesConnectorTransitIP(t *testing.T) {
+	const appName = "app1"
+	const ttl = time.Minute
+	pools := appctype.Conn25PoolsAttr{
+		V4MagicIPPool:   []netipx.IPRange{v4RangeFrom("0", "10")},
+		V6MagicIPPool:   []netipx.IPRange{v6RangeFrom("0", "10")},
+		V4TransitIPPool: []netipx.IPRange{v4RangeFrom("40", "40")}, // a single Transit IP
+		V6TransitIPPool: []netipx.IPRange{v6RangeFrom("40", "40")},
+	}
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       appName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, pools, nil)
+
+	c := newConn25(logger.Discard)
+	clock := tstest.NewClock(tstest.ClockOpts{Start: time.Now()})
+	c.client.assignments.clock = clock
+	c.reconfig(mustConfig(t, sn))
+
+	connA := testConnectorPeer
+	connB := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(100),
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x64})),
+	}).View()
+
+	as1, err := c.client.reserveAddresses(appName, "a.example.com.", netip.MustParseAddr("1.2.3.4"), ttl, connA, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registerTransitIPs(t, c.client, as1)
+	tipp := netip.PrefixFrom(as1.connectorAddr.transit, 32)
+	if got := c.client.extraWireGuardAllowedIPs(connA.ID()); !views.SliceContains(got, tipp) {
+		t.Fatalf("connector A allowed IPs = %v, want %v", got.AsSlice(), tipp)
+	}
+
+	// as1 expires with no flows; the next reservation reclaims it and, as
+	// the pool has a single Transit IP, reissues it for connector B.
+	clock.Advance(ttl + deadFlowWaitTimeout + time.Minute)
+	as2, err := c.client.reserveAddresses(appName, "b.example.com.", netip.MustParseAddr("5.6.7.8"), ttl, connB, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if as2.connectorAddr.transit != as1.connectorAddr.transit {
+		t.Fatalf("Transit IP not reissued (got %v, want %v); test no longer covers reuse", as2.connectorAddr.transit, as1.connectorAddr.transit)
+	}
+	if got := c.client.extraWireGuardAllowedIPs(connA.ID()); got.Len() != 0 {
+		t.Errorf("connector A still claims %v after its assignment expired", got.AsSlice())
+	}
+
+	// A registration for as1 that was in flight when it expired must not
+	// claim the reissued Transit IP for connector A.
+	if err := c.client.addTransitIPForConnector(*as1); err == nil {
+		t.Error("late registration of expired assignment succeeded; want error")
+	}
+	registerTransitIPs(t, c.client, as2)
+	if got := c.client.extraWireGuardAllowedIPs(connA.ID()); got.Len() != 0 {
+		t.Errorf("connector A allowed IPs = %v, want none", got.AsSlice())
+	}
+	if got := c.client.extraWireGuardAllowedIPs(connB.ID()); !views.SliceContains(got, tipp) {
+		t.Errorf("connector B allowed IPs = %v, want %v", got.AsSlice(), tipp)
+	}
 }

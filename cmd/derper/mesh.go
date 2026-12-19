@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -194,6 +195,13 @@ func parseMeshPeer(hostTuple string) (meshPeer, error) {
 	if err != nil {
 		return meshPeer{}, fmt.Errorf("invalid host in tuple %q: %w", hostTuple, err)
 	}
+	hostOnly := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostOnly = h
+	}
+	if a, err := netip.ParseAddr(hostOnly); err == nil && a.Zone() != "" {
+		return meshPeer{}, fmt.Errorf("invalid host in tuple %q: IPv6 zone not allowed in TLS host", hostTuple)
+	}
 	dialHost := host
 	if len(hostParts) == 2 {
 		dialHost, err = normalizeMeshAddr(hostParts[1], false)
@@ -317,7 +325,15 @@ func parseMeshWithFile(path string) ([]meshPeer, error) {
 
 func (m *meshManager) defaultNewClient(peer meshPeer, logf logger.Logf) (*derphttp.Client, error) {
 	netMon := netmon.NewStatic() // good enough for cmd/derper; no need for netns fanciness
-	c, err := derphttp.NewClient(m.s.PrivateKey(), "https://"+peer.host+"/derp", logf, netMon)
+	urlHost := peer.host
+	if a, err := netip.ParseAddr(urlHost); err == nil && a.Is6() {
+		if z := a.Zone(); z != "" {
+			urlHost = "[" + a.WithZone("").String() + "%25" + url.PathEscape(z) + "]"
+		} else {
+			urlHost = "[" + urlHost + "]"
+		}
+	}
+	c, err := derphttp.NewClient(m.s.PrivateKey(), "https://"+urlHost+"/derp", logf, netMon)
 	if err != nil {
 		return nil, err
 	}

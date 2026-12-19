@@ -2034,3 +2034,127 @@ func buildTestDNSResponse(t *testing.T, domain string, ip netip.Addr) []byte {
 
 	return msg
 }
+
+func buildTestDNSQueryType(t *testing.T, domain string, typ dns.Type) []byte {
+	t.Helper()
+	builder := dns.NewBuilder(nil, dns.Header{})
+	if err := builder.StartQuestions(); err != nil {
+		t.Fatal(err)
+	}
+	if err := builder.Question(dns.Question{
+		Name:  dns.MustNewName(domain),
+		Type:  typ,
+		Class: dns.ClassINET,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := builder.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
+
+func TestManagerAcceptDNSFalseLocalDomainsNXDOMAIN(t *testing.T) {
+	f := &fakeOSConfigurator{SplitDNS: true}
+	bus := eventbustest.NewBus(t)
+	dialer := tsdial.NewDialer(netmon.NewStatic())
+	dialer.SetBus(bus)
+	m := NewManager(t.Logf, f, health.NewTracker(bus), dialer, nil, &controlknobs.Knobs{}, "linux", bus)
+	defer m.Down()
+
+	cfg := Config{
+		AcceptDNS: false,
+		Hosts: map[dnsname.FQDN][]netip.Addr{
+			"exists.tailnet.ts.net.": {netip.MustParseAddr("100.64.0.1")},
+		},
+		LocalDomains: []dnsname.FQDN{"tailnet.ts.net.", "64.100.in-addr.arpa."},
+	}
+	if err := m.Set(cfg); err != nil {
+		t.Fatalf("m.Set: %v", err)
+	}
+	if diff := cmp.Diff(OSConfig{}, f.OSConfig, cmpopts.EquateEmpty()); diff != "" {
+		t.Fatalf("OSConfig not empty with AcceptDNS=false (-want +got):\n%s", diff)
+	}
+
+	tests := []struct {
+		name      string
+		domain    string
+		typ       dns.Type
+		wantRCode dns.RCode
+		wantSOA   bool
+		wantIP    netip.Addr
+	}{
+		{
+			name:      "existing_magicdns_host",
+			domain:    "exists.tailnet.ts.net.",
+			typ:       dns.TypeA,
+			wantRCode: dns.RCodeSuccess,
+			wantIP:    netip.MustParseAddr("100.64.0.1"),
+		},
+		{
+			name:      "missing_magicdns_host",
+			domain:    "missing.tailnet.ts.net.",
+			typ:       dns.TypeA,
+			wantRCode: dns.RCodeNameError,
+			wantSOA:   true,
+		},
+		{
+			name:      "missing_reverse_ptr",
+			domain:    "2.0.64.100.in-addr.arpa.",
+			typ:       dns.TypePTR,
+			wantRCode: dns.RCodeNameError,
+			wantSOA:   true,
+		},
+		{
+			name:      "unrelated_external_domain",
+			domain:    "example.com.",
+			typ:       dns.TypeA,
+			wantRCode: dns.RCodeServerFailure,
+		},
+	}
+
+	from := netip.MustParseAddrPort("127.0.0.1:12345")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			q := buildTestDNSQueryType(t, tt.domain, tt.typ)
+			resp, err := m.Query(context.Background(), q, "udp", from)
+			if err != nil {
+				t.Fatalf("m.Query(%s): %v", tt.domain, err)
+			}
+			var p dns.Parser
+			hdr, err := p.Start(resp)
+			if err != nil {
+				t.Fatalf("parse response header: %v", err)
+			}
+			if hdr.RCode != tt.wantRCode {
+				t.Fatalf("RCode = %v, want %v", hdr.RCode, tt.wantRCode)
+			}
+			if err := p.SkipAllQuestions(); err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantIP.IsValid() {
+				ah, err := p.AnswerHeader()
+				if err != nil || ah.Type != dns.TypeA {
+					t.Fatalf("AnswerHeader = (%+v, %v), want TypeA", ah, err)
+				}
+				a, err := p.AResource()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := netip.AddrFrom4(a.A); got != tt.wantIP {
+					t.Fatalf("A = %v, want %v", got, tt.wantIP)
+				}
+			}
+			if tt.wantSOA {
+				if err := p.SkipAllAnswers(); err != nil {
+					t.Fatal(err)
+				}
+				auth, err := p.AuthorityHeader()
+				if err != nil || auth.Type != dns.TypeSOA {
+					t.Fatalf("AuthorityHeader = (%+v, %v), want TypeSOA", auth, err)
+				}
+			}
+		})
+	}
+}

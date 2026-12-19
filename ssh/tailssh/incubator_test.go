@@ -746,3 +746,103 @@ func TestLoginRelayStaysInProcessGroup(t *testing.T) {
 		t.Errorf("login ran in process group %s; want the incubator's, %s", got, want)
 	}
 }
+
+func TestMergeLegacyClientEnv(t *testing.T) {
+	t.Run("old_parent_recovers_valid_term_and_locale", func(t *testing.T) {
+		ia, err := parseIncubatorArgs([]string{"--groups=1000"})
+		if err != nil {
+			t.Fatalf("parseIncubatorArgs: %v", err)
+		}
+		if err := ia.loadForwardedEnv(); err != nil {
+			t.Fatalf("loadForwardedEnv: %v", err)
+		}
+		t.Setenv("TERM", "xterm-256color")
+		t.Setenv("LANG", "en_US.UTF-8")
+		t.Setenv("LC_CTYPE", "C.UTF-8")
+		ia.mergeLegacyClientEnv([]string{
+			"HOME=/home/alice",
+			"TERM=xterm-256color",
+			"LANG=en_US.UTF-8",
+			"LC_CTYPE=C.UTF-8",
+		})
+		for _, want := range []string{"TERM=xterm-256color", "LANG=en_US.UTF-8", "LC_CTYPE=C.UTF-8"} {
+			if !slices.Contains(ia.forwardedEnv, want) {
+				t.Errorf("forwardedEnv = %q, want to contain %q", ia.forwardedEnv, want)
+			}
+		}
+		for _, kv := range ia.forwardedEnv {
+			if strings.HasPrefix(kv, "HOME=") {
+				t.Errorf("forwardedEnv unexpectedly contains %q", kv)
+			}
+		}
+		allow := ia.suAllowEnvKeys()
+		for _, k := range []string{"TERM", "LANG", "LC_CTYPE"} {
+			if !slices.Contains(allow, k) {
+				t.Errorf("suAllowEnvKeys = %q, want to contain %q", allow, k)
+			}
+		}
+		for _, kv := range ia.rootExecEnviron() {
+			if k, _, _ := strings.Cut(kv, "="); clientDerivedEnvKey(k) {
+				t.Errorf("rootExecEnviron unexpectedly contains client-derived %q", kv)
+			}
+		}
+	})
+
+	t.Run("old_parent_policy_forwarded_takes_precedence", func(t *testing.T) {
+		raw, _ := json.Marshal([]string{"LANG=fr_FR.UTF-8", "FOO=bar"})
+		ia, err := parseIncubatorArgs([]string{"--groups=1000", "--encoded-env=" + fmt.Sprintf("%q", raw)})
+		if err != nil {
+			t.Fatalf("parseIncubatorArgs: %v", err)
+		}
+		if err := ia.loadForwardedEnv(); err != nil {
+			t.Fatalf("loadForwardedEnv: %v", err)
+		}
+		ia.mergeLegacyClientEnv([]string{"TERM=xterm-256color", "LANG=en_US.UTF-8"})
+		want := []string{"LANG=fr_FR.UTF-8", "FOO=bar", "TERM=xterm-256color"}
+		if !slices.Equal(ia.forwardedEnv, want) {
+			t.Errorf("forwardedEnv = %q, want %q", ia.forwardedEnv, want)
+		}
+	})
+
+	t.Run("old_parent_rejects_unsafe_values", func(t *testing.T) {
+		ia, err := parseIncubatorArgs([]string{"--groups=1000"})
+		if err != nil {
+			t.Fatalf("parseIncubatorArgs: %v", err)
+		}
+		ia.mergeLegacyClientEnv([]string{
+			"TERM=x/bad",
+			"LANG=/etc/passwd",
+			"LC_ALL=-opt",
+			"LC_CTYPE=a\x00b",
+			"LD_PRELOAD=/evil.so",
+		})
+		if len(ia.forwardedEnv) != 0 {
+			t.Errorf("forwardedEnv = %q, want empty", ia.forwardedEnv)
+		}
+	})
+
+	t.Run("old_parent_last_valid_term_wins", func(t *testing.T) {
+		ia, err := parseIncubatorArgs([]string{"--groups=1000"})
+		if err != nil {
+			t.Fatalf("parseIncubatorArgs: %v", err)
+		}
+		ia.mergeLegacyClientEnv([]string{"TERM=dumb", "TERM=xterm-256color", "TERM=x/bad"})
+		want := []string{"TERM=xterm-256color"}
+		if !slices.Equal(ia.forwardedEnv, want) {
+			t.Errorf("forwardedEnv = %q, want %q", ia.forwardedEnv, want)
+		}
+	})
+
+	t.Run("new_parent_with_env_fd_ignores_environ", func(t *testing.T) {
+		ia, err := parseIncubatorArgs([]string{"--groups=1000", "--env-fd=3"})
+		if err != nil {
+			t.Fatalf("parseIncubatorArgs: %v", err)
+		}
+		ia.forwardedEnv = []string{"LANG=en_US.UTF-8"}
+		ia.mergeLegacyClientEnv([]string{"TERM=ambient-term", "LC_ALL=C"})
+		want := []string{"LANG=en_US.UTF-8"}
+		if !slices.Equal(ia.forwardedEnv, want) {
+			t.Errorf("forwardedEnv = %q, want %q", ia.forwardedEnv, want)
+		}
+	})
+}

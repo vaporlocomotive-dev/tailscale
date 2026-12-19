@@ -199,6 +199,71 @@ func TestDomainRoutes(t *testing.T) {
 	}
 }
 
+func TestObserveDNSResponseWildcardCNAMEChain(t *testing.T) {
+	t.Run("wildcard_in_middle_of_cname_chain", func(t *testing.T) {
+		ctx := t.Context()
+		bus := eventbustest.NewBus(t)
+		rc := &appctest.RouteCollector{}
+		a := NewAppConnector(Config{
+			Logf:            t.Logf,
+			EventBus:        bus,
+			RouteAdvertiser: rc,
+		})
+		t.Cleanup(a.Close)
+
+		a.updateDomains([]string{"*.example.com"})
+		if err := a.ObserveDNSResponse(dnsCNAMEResponse("192.0.0.10", "outside.example.org.", "www.example.com.", "example.org.")); err != nil {
+			t.Fatalf("ObserveDNSResponse: %v", err)
+		}
+		a.Wait(ctx)
+
+		wantRoutes := []netip.Prefix{netip.MustParsePrefix("192.0.0.10/32")}
+		if got := rc.Routes(); !slices.Equal(got, wantRoutes) {
+			t.Errorf("routes = %v, want %v", got, wantRoutes)
+		}
+		wantAddrs := []netip.Addr{netip.MustParseAddr("192.0.0.10")}
+		if got := a.DomainRoutes()["www.example.com"]; !slices.Equal(got, wantAddrs) {
+			t.Errorf("DomainRoutes[www.example.com] = %v, want %v", got, wantAddrs)
+		}
+	})
+
+	t.Run("wildcard_target_kept_when_query_domain_removed", func(t *testing.T) {
+		ctx := t.Context()
+		bus := eventbustest.NewBus(t)
+		rc := &appctest.RouteCollector{}
+		a := NewAppConnector(Config{
+			Logf:            t.Logf,
+			EventBus:        bus,
+			RouteAdvertiser: rc,
+			HasStoredRoutes: true,
+		})
+		t.Cleanup(a.Close)
+
+		a.updateDomains([]string{"b.example.org", "*.example.com"})
+		if err := a.ObserveDNSResponse(dnsCNAMEResponse("192.0.0.20", "b.example.org.", "x.example.com.", "y.example.com.")); err != nil {
+			t.Fatalf("ObserveDNSResponse: %v", err)
+		}
+		a.Wait(ctx)
+
+		wantAddr := netip.MustParseAddr("192.0.0.20")
+		dr := a.DomainRoutes()
+		if !slices.Equal(dr["y.example.com"], []netip.Addr{wantAddr}) {
+			t.Errorf("DomainRoutes[y.example.com] = %v, want [%v]", dr["y.example.com"], wantAddr)
+		}
+		if len(dr["b.example.org"]) != 0 {
+			t.Errorf("DomainRoutes[b.example.org] = %v, want empty", dr["b.example.org"])
+		}
+
+		a.updateDomains([]string{"*.example.com"})
+		a.Wait(ctx)
+
+		wantRoutes := []netip.Prefix{netip.MustParsePrefix("192.0.0.20/32")}
+		if got := rc.Routes(); !slices.Equal(got, wantRoutes) {
+			t.Errorf("routes after removing b.example.org = %v, want %v", got, wantRoutes)
+		}
+	})
+}
+
 func TestObserveDNSResponse(t *testing.T) {
 	ctx := t.Context()
 	bus := eventbustest.NewBus(t)

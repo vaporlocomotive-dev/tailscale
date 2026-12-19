@@ -1201,6 +1201,26 @@ func TestServeDevConfigMutations(t *testing.T) {
 				wantErr: anyErr(),
 			}},
 		},
+		{
+			name: "set_path_dir_off_without_trailing_slash",
+			steps: []step{
+				{
+					command: cmd("serve --bg --set-path /subdir " + filepath.Join(td, "subdir")),
+					want: &ipn.ServeConfig{
+						TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+						Web: map[ipn.HostPort]*ipn.WebServerConfig{
+							"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
+								"/subdir/": {Path: filepath.Join(td, "subdir")},
+							}},
+						},
+					},
+				},
+				{
+					command: cmd("serve --set-path /subdir off"),
+					want:    &ipn.ServeConfig{},
+				},
+			},
+		},
 	}
 
 	for _, group := range groups {
@@ -1334,6 +1354,13 @@ func TestSrcTypeFromFlags(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("port-too-high-names-flag", func(t *testing.T) {
+		_, _, err := srvTypeAndPortFromFlags(&serveEnv{tcp: 70000})
+		if err == nil || !strings.Contains(err.Error(), "tcp flag") {
+			t.Fatalf("err = %v, want error mentioning tcp flag", err)
+		}
+	})
 }
 
 func TestAcceptSetAppCapsFlag(t *testing.T) {
@@ -2927,4 +2954,70 @@ func TestRunServeSetConfig(t *testing.T) {
 		}
 	})
 
+}
+
+func TestRunServeGetConfigEdgeCases(t *testing.T) {
+	const fooSvc = tailcfg.ServiceName("svc:foo")
+
+	t.Run("remote_proxy_without_port_uses_scheme_default", func(t *testing.T) {
+		lc := &fakeLocalServeClient{config: &ipn.ServeConfig{
+			Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+				fooSvc: {
+					TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+					Web: map[ipn.HostPort]*ipn.WebServerConfig{
+						"foo.test.ts.net:443": {Handlers: map[string]*ipn.HTTPHandler{
+							"/": {Proxy: "https://example.com"},
+						}},
+					},
+				},
+			},
+		}}
+		var stdout, stderr bytes.Buffer
+		g := &serveEnv{lc: lc, service: fooSvc, testStdout: &stdout, testStderr: &stderr}
+		if err := g.runServeGetConfig(context.Background(), nil); err != nil {
+			t.Fatalf("get-config: %v", err)
+		}
+		if !strings.Contains(stdout.String(), `"tcp:443": "https://example.com:443"`) {
+			t.Errorf("get-config output missing defaulted port:\n%s", stdout.String())
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		handlers map[string]*ipn.HTTPHandler
+	}{
+		{
+			name:     "proxy_with_path",
+			handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://localhost:3000/api"}},
+		},
+		{
+			name:     "text_handler",
+			handlers: map[string]*ipn.HTTPHandler{"/": {Text: "hello"}},
+		},
+		{
+			name: "extra_non_root_mount",
+			handlers: map[string]*ipn.HTTPHandler{
+				"/":    {Proxy: "http://localhost:3000"},
+				"/api": {Proxy: "http://localhost:3001"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lc := &fakeLocalServeClient{config: &ipn.ServeConfig{
+				Services: map[tailcfg.ServiceName]*ipn.ServiceConfig{
+					fooSvc: {
+						TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}},
+						Web: map[ipn.HostPort]*ipn.WebServerConfig{
+							"foo.test.ts.net:443": {Handlers: tc.handlers},
+						},
+					},
+				},
+			}}
+			var stdout, stderr bytes.Buffer
+			g := &serveEnv{lc: lc, service: fooSvc, testStdout: &stdout, testStderr: &stderr}
+			if err := g.runServeGetConfig(context.Background(), nil); err == nil {
+				t.Fatalf("get-config unexpectedly succeeded with output:\n%s", stdout.String())
+			}
+		})
+	}
 }

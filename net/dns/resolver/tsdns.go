@@ -463,7 +463,7 @@ func (r *Resolver) Query(ctx context.Context, bs []byte, family string, from net
 	}
 
 	out = checkResponseSizeAndSetTC(out, bs, family, r.logf)
-	return &Response{Bs: out}, nil
+	return &Response{Bs: out, AnsweredLocally: true}, nil
 }
 
 // QueryLocal resolves bs against only the local zone (Hosts, MagicDNSHosts,
@@ -487,7 +487,7 @@ func (r *Resolver) QueryLocal(bs []byte, family string) (*Response, bool, error)
 		return nil, false, err
 	}
 	out = checkResponseSizeAndSetTC(out, bs, family, r.logf)
-	return &Response{Bs: out}, true, nil
+	return &Response{Bs: out, AnsweredLocally: true}, true, nil
 }
 
 // hostFallbackKey identifies a host-resolver fallback query for singleflighting.

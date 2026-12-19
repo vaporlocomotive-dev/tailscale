@@ -131,6 +131,10 @@ func (lm *Limiter[K]) allowBucketLocked(b *bucket, now time.Time) bool {
 }
 
 func (lm *Limiter[K]) updateBucketLocked(b *bucket, now time.Time) {
+	if lm.RefillInterval <= 0 {
+		// No refill configured (e.g. the zero value): tokens never come back.
+		return
+	}
 	now = now.Truncate(lm.RefillInterval)
 	if now.Before(b.lastUpdate) {
 		return

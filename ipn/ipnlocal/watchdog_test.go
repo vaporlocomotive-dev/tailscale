@@ -62,3 +62,54 @@ func TestCheckDeadlocksRateLimitAndTimerReuse(t *testing.T) {
 	}
 	done()
 }
+
+func TestCheckDeadlocksRearmsProbeAfterDoneInSameSecond(t *testing.T) {
+	t.Run("same_second_rearm", func(t *testing.T) {
+		clock := tstest.NewClock(tstest.ClockOpts{Start: time.Unix(123, 0)})
+		b := &LocalBackend{clock: clock}
+
+		done1 := b.CheckDeadlocks()
+		done1()
+
+		done2 := b.CheckDeadlocks()
+		b.deadlockTimerMu.Lock()
+		armed := b.deadlockProbeTimer != nil && b.deadlockProbeTimer.Stop()
+		b.deadlockTimerMu.Unlock()
+		done2()
+
+		if !armed {
+			t.Fatal("CheckDeadlocks did not re-arm probe timer after done() in the same second")
+		}
+	})
+
+	t.Run("done_does_not_stop_reentered_check", func(t *testing.T) {
+		clock := tstest.NewClock(tstest.ClockOpts{Start: time.Unix(123, 0)})
+		b := &LocalBackend{clock: clock}
+
+		done1 := b.CheckDeadlocks()
+
+		// Hold deadlockTimerMu so done1 blocks after decrementing in-flight to 0.
+		b.deadlockTimerMu.Lock()
+		finished := make(chan struct{})
+		go func() {
+			done1()
+			close(finished)
+		}()
+		for b.deadlockChecksInFlight.Load() != 0 {
+			// Wait until done1 has decremented past 0 and is waiting on deadlockTimerMu.
+		}
+		// Simulate a concurrent caller entering CheckDeadlocks before done1 acquires deadlockTimerMu.
+		b.deadlockChecksInFlight.Add(1)
+		b.deadlockTimerMu.Unlock()
+		<-finished
+
+		b.deadlockTimerMu.Lock()
+		armed := b.deadlockProbeTimer != nil && b.deadlockProbeTimer.Stop()
+		b.deadlockTimerMu.Unlock()
+		b.deadlockChecksInFlight.Add(-1)
+
+		if !armed {
+			t.Fatal("doneDeadlockCheck stopped probe timer even though another check is in flight")
+		}
+	})
+}

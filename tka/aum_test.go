@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -325,5 +326,24 @@ func TestAUMHashes(t *testing.T) {
 	}
 	if bytes.Equal(aumHash1[:], aumHash2[:]) {
 		t.Error("aum hash didnt change")
+	}
+}
+
+func TestAUMHashUnmarshalTextRejectsNewlinesAndReportsWantLen(t *testing.T) {
+	var h AUMHash
+	for i := range h {
+		h[i] = 0xff
+	}
+	withNewline := append(bytes.Repeat([]byte("A"), 51), '\n')
+	if err := h.UnmarshalText(withNewline); err == nil {
+		t.Fatalf("UnmarshalText accepted 51 base32 chars + newline; got %x", h)
+	}
+
+	err := h.UnmarshalText([]byte("short"))
+	if err == nil {
+		t.Fatal("UnmarshalText accepted short input; want error")
+	}
+	if !strings.Contains(err.Error(), "want 32") {
+		t.Fatalf("UnmarshalText error = %q; want substring %q", err.Error(), "want 32")
 	}
 }

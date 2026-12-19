@@ -478,6 +478,9 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		if c.url != nil {
 			urlStr = c.url.String()
 		} else {
+			if len(reg.Nodes) == 0 {
+				return nil, 0, fmt.Errorf("no nodes for %s", c.targetString(reg))
+			}
 			urlStr = c.urlString(reg.Nodes[0])
 		}
 		c.logf("%s: connecting websocket to %v", caller, urlStr)
@@ -486,6 +489,7 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 			c.logf("%s: websocket to %v error: %v", caller, urlStr, err)
 			return nil, 0, err
 		}
+		tcpConn = conn
 		brw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 		derpClient, err := derp.NewClient(c.privateKey, conn, brw, c.logf,
 			derp.MeshKey(c.MeshKey),
@@ -498,7 +502,11 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		}
 		if c.preferred {
 			if err := derpClient.NotePreferred(true); err != nil {
-				go conn.Close()
+				return nil, 0, err
+			}
+		}
+		if c.WatchConnectionChanges {
+			if err := derpClient.WatchConnectionChanges(); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -508,6 +516,12 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		c.tlsState = wsTLSState
 		c.connGen++
 		recordConnectTLSMetric(wsTLSState)
+
+		localAddr, _ := c.client.LocalAddr()
+		c.atomicState.Store(ConnectedState{
+			Connected: true,
+			LocalAddr: localAddr,
+		})
 		return c.client, c.connGen, nil
 	case c.url != nil:
 		c.logf("%s: connecting to %v", caller, c.url)
@@ -788,6 +802,11 @@ func (c *Client) DialRegionTLS(ctx context.Context, reg *tailcfg.DERPRegion) (tl
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("dialRegion(%d): %w", reg.RegionID, err)
 	}
+	defer func() {
+		if err != nil {
+			tcpConn.Close()
+		}
+	}()
 	done := make(chan bool) // unbuffered
 	defer close(done)
 
@@ -1091,8 +1110,22 @@ func (c *Client) Ping(ctx context.Context) error {
 	gotPing := make(chan bool, 1)
 	c.registerPing(data, gotPing)
 	defer c.unregisterPing(data)
-	if err := c.SendPing(data); err != nil {
-		return err
+	sendErr := make(chan error, 1)
+	go func() {
+		sendErr <- c.SendPing(data)
+	}()
+	for sendErr != nil {
+		select {
+		case err := <-sendErr:
+			if err != nil {
+				return err
+			}
+			sendErr = nil
+		case <-gotPing:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	select {
 	case <-gotPing:

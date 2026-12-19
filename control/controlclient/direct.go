@@ -679,7 +679,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	}
 
 	c.logf("doLogin(regen=%v, hasUrl=%v)", regen, opt.URL != "")
-	if serverKey.IsZero() {
+	if serverNoiseKey.IsZero() {
 		keys, err := loadServerPubKeys(ctx, c.httpc, c.serverURL)
 		if err != nil && c.interceptedDial != nil && c.interceptedDial.Load() {
 			c.health.SetUnhealthy(macOSScreenTime, nil)
@@ -690,6 +690,11 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 			return regen, opt.URL, nil, err
 		}
 		c.logf("control server key from %s: ts2021=%s, legacy=%v", c.serverURL, keys.PublicKey.ShortString(), keys.LegacyPublicKey.ShortString())
+
+		if keys.PublicKey.IsZero() {
+			c.httpc.CloseIdleConnections()
+			return false, "", nil, errors.New("control server is too old; no noise key")
+		}
 
 		c.mu.Lock()
 		c.serverLegacyKey = keys.LegacyPublicKey
@@ -842,7 +847,7 @@ func (c *Direct) doLogin(ctx context.Context, opt loginOpt) (mustRegen bool, new
 	}
 	resp := tailcfg.RegisterResponse{}
 	if err := decode(res, &resp); err != nil {
-		c.logf("error decoding RegisterResponse with server key %s and machine key %s: %v", serverKey, machinePrivKey.Public(), err)
+		c.logf("error decoding RegisterResponse with server key %s and machine key %s: %v", serverNoiseKey, machinePrivKey.Public(), err)
 		return regen, opt.URL, nil, fmt.Errorf("register request: %v", err)
 	}
 	if DevKnob.DumpRegister() {
@@ -1520,7 +1525,7 @@ func (ms *mapSession) decodeMsg(compressedMsg []byte, v *tailcfg.MapResponse) er
 		return fmt.Errorf("response: %v", err)
 	}
 	if v.KeepAlive && string(b) == justKeepAliveStr {
-		ms.keepAliveZ = compressedMsg
+		ms.keepAliveZ = bytes.Clone(compressedMsg)
 	}
 	return nil
 }

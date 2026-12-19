@@ -661,17 +661,22 @@ func (m *Mutation) Commit() Result {
 	// Diff each snapshotted peer's allowed prefixes against the
 	// final working state to populate Result.AllowedIPs. Both
 	// sides are sorted, so slices.Equal detects no-ops.
+	//
+	// A key can move between NodeIDs within one commit, so deletions
+	// of old keys are applied only after all new prefix lists, to keep
+	// the result independent of map iteration order.
+	var deletedKeys []key.NodePublic
 	for id, was := range before {
 		now, _ := rm.peerAllowedIPsLocked(id)
 		p, exists := rm.peers[id]
 		switch {
 		case !exists:
 			if was.pfxs != nil {
-				mak.Set(&res.AllowedIPs, was.key, nil) // nil signals deletion; see Result.AllowedIPs
+				deletedKeys = append(deletedKeys, was.key)
 			}
 		case was.existed && was.key != p.Key:
 			if was.pfxs != nil {
-				mak.Set(&res.AllowedIPs, was.key, nil) // nil signals deletion; see Result.AllowedIPs
+				deletedKeys = append(deletedKeys, was.key)
 			}
 			if now != nil {
 				mak.Set(&res.AllowedIPs, p.Key, now)
@@ -682,13 +687,28 @@ func (m *Mutation) Commit() Result {
 			}
 		}
 	}
+	for _, k := range deletedKeys {
+		if _, ok := res.AllowedIPs[k]; !ok {
+			mak.Set(&res.AllowedIPs, k, nil) // nil signals deletion; see Result.AllowedIPs
+		}
+	}
 	return res
 }
 
 // normalizePrefix unmaps a 4-in-6 prefix address and masks off any
 // non-address bits.
 func normalizePrefix(p netip.Prefix) netip.Prefix {
-	return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked()
+	return unmapPrefix(p).Masked()
+}
+
+// unmapPrefix converts a 4-in-6 prefix covering only IPv4-mapped
+// addresses (::ffff:0:0/96 or longer) to the equivalent IPv4 prefix,
+// adjusting the prefix length. Other prefixes are returned unchanged.
+func unmapPrefix(p netip.Prefix) netip.Prefix {
+	if a := p.Addr(); a.Is4In6() && p.Bits() >= 96 {
+		return netip.PrefixFrom(a.Unmap(), p.Bits()-96)
+	}
+	return p
 }
 
 // contribs returns the normalized per-prefix contributions of p,
@@ -700,7 +720,7 @@ func normalizePrefix(p netip.Prefix) netip.Prefix {
 func (rm *RouteManager) contribs(p peerView) map[netip.Prefix]contribKind {
 	c := make(map[netip.Prefix]contribKind, len(p.SelfAddrs)+len(p.Routes))
 	add := func(pfx netip.Prefix, kind contribKind) {
-		pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits())
+		pfx = unmapPrefix(pfx)
 		if mm := pfx.Masked(); pfx != mm {
 			rm.logf("routemanager: prefix %s from %s has non-address bits set; expected %s; skipping", pfx, p.Key.ShortString(), mm)
 			return
@@ -885,9 +905,14 @@ func (rm *RouteManager) eligible(id tailcfg.NodeID, pfx netip.Prefix, kind contr
 	}
 	if kind&kindRoute != 0 {
 		if tsaddr.IsExitRoute(pfx) {
-			return rm.prefs.ExitNodeID != 0 && id == rm.prefs.ExitNodeID
+			if rm.prefs.ExitNodeID != 0 && id == rm.prefs.ExitNodeID {
+				return true
+			}
+		} else if rm.prefs.RouteAll {
+			return true
 		}
-		return rm.prefs.RouteAll
+		// Fall through: an ineligible route doesn't hide an extra
+		// allowed IP for the same prefix.
 	}
 	return kind&kindExtra != 0
 }

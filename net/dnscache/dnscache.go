@@ -264,6 +264,10 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ip, v6 netip.Addr
 			return zaddr, zaddr, nil, fmt.Errorf("dnscache: unexpected hostname %q doesn't match expected %q", host, r.SingleHost)
 		}
 		for _, naIP := range r.SingleHostStaticResult {
+			naIP = naIP.Unmap()
+			if !naIP.IsValid() {
+				continue
+			}
 			if !ip.IsValid() && naIP.Is4() {
 				ip = naIP
 			}
@@ -274,6 +278,9 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ip, v6 netip.Addr
 		}
 		if !ip.IsValid() && v6.IsValid() {
 			ip = v6
+		}
+		if !ip.IsValid() {
+			return zaddr, zaddr, nil, fmt.Errorf("no IPs for %q found", host)
 		}
 		r.dlogf("returning %d static results", len(allIPs))
 		return
@@ -687,7 +694,7 @@ func (dc *dialCall) raceDial(ctx context.Context, ips []netip.Addr) (net.Conn, e
 		return nil, errors.New("no IPs")
 	}
 	return netx.RaceDial(ctx, addrs, func(ctx context.Context, network, address string) (net.Conn, error) {
-		c, err := dc.d.fwd(ctx, network, address)
+		c, err := dc.d.fwd(ctx, dc.network, address)
 		ipp, _ := netip.ParseAddrPort(address)
 		dc.noteDialResult(ipp.Addr(), err)
 		return c, err

@@ -6,7 +6,9 @@ package memnet
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -134,4 +136,118 @@ func TestDeadlineAfterClose(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestPipeReadZeroLenNoSpin(t *testing.T) {
+	p := NewPipe("p1", 16)
+	if _, err := p.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		n, err := p.Read(nil)
+		ch <- result{n, err}
+	}()
+	select {
+	case res := <-ch:
+		if res.n != 0 || res.err != nil {
+			t.Fatalf("Read(nil) on open pipe = (%d, %v), want (0, nil)", res.n, res.err)
+		}
+	case <-time.After(time.Second):
+		p.Close()
+		t.Fatal("Read(nil) hung/spun")
+	}
+
+	buf := make([]byte, 2)
+	if n, err := p.Read(buf); err != nil || string(buf[:n]) != "hi" {
+		t.Fatalf("Read after Read(nil) = (%q, %v), want (%q, nil)", string(buf[:n]), err, "hi")
+	}
+
+	p.Close()
+	if n, err := p.Read(nil); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read(nil) on closed empty pipe = (%d, %v), want (0, io.EOF)", n, err)
+	}
+}
+
+func TestPipeBlockAfterCloseDoesNotDeadlockRead(t *testing.T) {
+	p := NewPipe("p1", 16)
+	p.Close()
+	if err := p.Block(); err == nil {
+		t.Fatal("Block on closed pipe succeeded; want error")
+	}
+	if err := p.Unblock(); err == nil || !strings.Contains(err.Error(), ".Unblock:") {
+		t.Fatalf("Unblock on closed pipe err = %v; want error containing .Unblock:", err)
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		n, err := p.Read(make([]byte, 1))
+		ch <- result{n, err}
+	}()
+	select {
+	case res := <-ch:
+		if res.n != 0 || !errors.Is(res.err, io.EOF) {
+			t.Fatalf("Read after Close+Block = (%d, %v), want (0, io.EOF)", res.n, res.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Read after Close+Block deadlocked")
+	}
+}
+
+func TestPipeConcurrentWritersNoLostWakeup(t *testing.T) {
+	for i := range 30 {
+		p := NewPipe("p1", 1)
+		if _, err := p.Write([]byte{'0'}); err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 2)
+		go func() {
+			_, err := p.Write([]byte{'1'})
+			errCh <- err
+		}()
+		go func() {
+			_, err := p.Write([]byte{'2'})
+			errCh <- err
+		}()
+		time.Sleep(time.Millisecond)
+
+		done := make(chan struct{})
+		var got [3]byte
+		var readErr error
+		go func() {
+			defer close(done)
+			for j := range 3 {
+				if _, err := p.Read(got[j : j+1]); err != nil {
+					readErr = err
+					return
+				}
+			}
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			p.Close()
+			t.Fatalf("iter %d: deadlock: lost wakeup between writers and reader", i)
+		}
+		if readErr != nil {
+			t.Fatalf("iter %d: Read err = %v", i, readErr)
+		}
+		for range 2 {
+			if err := <-errCh; err != nil {
+				t.Fatalf("iter %d: Write err = %v", i, err)
+			}
+		}
+		seen := map[byte]bool{got[0]: true, got[1]: true, got[2]: true}
+		if !seen['0'] || !seen['1'] || !seen['2'] {
+			t.Fatalf("iter %d: got bytes %q, want permutation of 012", i, got[:])
+		}
+		p.Close()
+	}
 }

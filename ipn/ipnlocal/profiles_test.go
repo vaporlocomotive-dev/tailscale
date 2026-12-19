@@ -1335,3 +1335,144 @@ func TestProfileCreatedStamped(t *testing.T) {
 		t.Errorf("Created changed across update: got %v, want %v", got, start)
 	}
 }
+
+func TestReadKnownProfilesNullJSON(t *testing.T) {
+	store := new(mem.Store)
+	if err := store.WriteState(ipn.KnownProfilesStateKey, []byte("null")); err != nil {
+		t.Fatal(err)
+	}
+	pm, err := newProfileManagerWithGOOS(store, logger.Discard, health.NewTracker(eventbustest.NewBus(t)), "linux")
+	if err != nil {
+		t.Fatalf("newProfileManagerWithGOOS: %v", err)
+	}
+	if pm.knownProfiles == nil {
+		t.Fatal("pm.knownProfiles is nil after reading JSON null")
+	}
+	pm.SwitchToNewProfile()
+	p := pm.CurrentPrefs().AsStruct()
+	p.Persist = &persist.Persist{
+		NodeID:         "node1",
+		PrivateNodeKey: key.NewNode(),
+		UserProfile: tailcfg.UserProfile{
+			ID:        1,
+			LoginName: "alice@example.com",
+		},
+	}
+	if err := pm.SetPrefs(p.View(), ipn.NetworkProfile{}); err != nil {
+		t.Fatalf("SetPrefs: %v", err)
+	}
+	if got := len(pm.Profiles()); got != 1 {
+		t.Fatalf("len(Profiles()) = %d, want 1", got)
+	}
+}
+
+type failingWriteStore struct {
+	*mem.Store
+	failKey ipn.StateKey
+	err     error
+}
+
+func (s *failingWriteStore) WriteState(id ipn.StateKey, bs []byte) error {
+	if id == s.failKey && s.err != nil {
+		return s.err
+	}
+	return s.Store.WriteState(id, bs)
+}
+
+func TestDeleteProfileWriteErrorPreservesCurrentProfile(t *testing.T) {
+	store := &failingWriteStore{Store: new(mem.Store)}
+	pm, err := newProfileManagerWithGOOS(store, logger.Discard, health.NewTracker(eventbustest.NewBus(t)), "linux")
+	if err != nil {
+		t.Fatalf("newProfileManagerWithGOOS: %v", err)
+	}
+	pm.SwitchToNewProfile()
+	p := pm.CurrentPrefs().AsStruct()
+	p.Persist = &persist.Persist{
+		NodeID:         "node1",
+		PrivateNodeKey: key.NewNode(),
+		UserProfile: tailcfg.UserProfile{
+			ID:        1,
+			LoginName: "alice@example.com",
+		},
+	}
+	if err := pm.SetPrefs(p.View(), ipn.NetworkProfile{}); err != nil {
+		t.Fatalf("SetPrefs: %v", err)
+	}
+
+	origProfile := pm.CurrentProfile()
+	origPrefs := pm.CurrentPrefs()
+	wantErr := errors.New("disk full")
+	store.failKey = origProfile.Key()
+	store.err = wantErr
+
+	pm.StateChangeHook = func(profile ipn.LoginProfileView, prefs ipn.PrefsView, sameNode bool) {
+		t.Errorf("unexpected StateChangeHook call on failed delete: profile=%v sameNode=%v", profile.ID(), sameNode)
+	}
+
+	if err := pm.DeleteProfile(origProfile.ID()); !errors.Is(err, wantErr) {
+		t.Fatalf("DeleteProfile err = %v, want %v", err, wantErr)
+	}
+	if got := pm.CurrentProfile().ID(); got != origProfile.ID() {
+		t.Errorf("CurrentProfile().ID() = %q, want %q", got, origProfile.ID())
+	}
+	if !pm.CurrentPrefs().Equals(origPrefs) {
+		t.Errorf("CurrentPrefs changed after failed delete: got %v, want %v", pm.CurrentPrefs().Pretty(), origPrefs.Pretty())
+	}
+	if _, ok := pm.knownProfiles[origProfile.ID()]; !ok {
+		t.Errorf("profile %q removed from knownProfiles after failed delete", origProfile.ID())
+	}
+}
+
+func TestFindMatchingProfilesZeroUserIDDoesNotCollide(t *testing.T) {
+	pm, err := newProfileManagerWithGOOS(new(mem.Store), logger.Discard, health.NewTracker(eventbustest.NewBus(t)), "linux")
+	if err != nil {
+		t.Fatalf("newProfileManagerWithGOOS: %v", err)
+	}
+	setZeroUserProfile := func(nodeID tailcfg.StableNodeID, loginName string) {
+		t.Helper()
+		pm.SwitchToNewProfile()
+		p := pm.CurrentPrefs().AsStruct()
+		p.Persist = &persist.Persist{
+			NodeID:         nodeID,
+			PrivateNodeKey: key.NewNode(),
+			UserProfile: tailcfg.UserProfile{
+				ID:        0,
+				LoginName: loginName,
+			},
+		}
+		if err := pm.SetPrefs(p.View(), ipn.NetworkProfile{}); err != nil {
+			t.Fatalf("SetPrefs(%s): %v", nodeID, err)
+		}
+	}
+
+	setZeroUserProfile("node1", "node1@example.com")
+	node1ID := pm.CurrentProfile().ID()
+
+	setZeroUserProfile("node2", "node2@example.com")
+	if got := len(pm.Profiles()); got != 2 {
+		t.Fatalf("len(Profiles()) after adding distinct zero-UserID node2 = %d, want 2", got)
+	}
+
+	setZeroUserProfile("node1", "node1@example.com")
+	if got := pm.CurrentProfile().ID(); got != node1ID {
+		t.Errorf("CurrentProfile().ID() for repeat node1 = %q, want %q", got, node1ID)
+	}
+	if got := len(pm.Profiles()); got != 2 {
+		t.Fatalf("len(Profiles()) after repeat node1 = %d, want 2", got)
+	}
+}
+
+func TestLoadSavedPrefsNullConfigWithParseErrorNoPanic(t *testing.T) {
+	store := new(mem.Store)
+	pm, err := newProfileManagerWithGOOS(store, logger.Discard, health.NewTracker(eventbustest.NewBus(t)), "linux")
+	if err != nil {
+		t.Fatalf("newProfileManagerWithGOOS: %v", err)
+	}
+	sk := ipn.StateKey(t.Name())
+	if err := pm.store.WriteState(sk, []byte(`{"Config": null, "Hostname": 123}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.loadSavedPrefs(sk); err == nil {
+		t.Fatal("loadSavedPrefs returned nil error, want parse error")
+	}
+}

@@ -131,6 +131,10 @@ func (b *LocalBackend) driveSetShareLocked(share *drive.Share) (views.SliceView[
 // - share already exists under new name
 func (b *LocalBackend) DriveRenameShare(oldName, newName string) error {
 	var err error
+	oldName, err = drive.NormalizeShareName(oldName)
+	if err != nil {
+		return err
+	}
 	newName, err = drive.NormalizeShareName(newName)
 	if err != nil {
 		return err

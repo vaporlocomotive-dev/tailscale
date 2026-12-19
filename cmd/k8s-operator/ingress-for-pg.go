@@ -308,6 +308,20 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 		return false, fmt.Errorf("error determining DNS name for service: %w", err)
 	}
 
+	var tlsHost string
+	if len(ing.Spec.TLS) > 0 && len(ing.Spec.TLS[0].Hosts) > 0 {
+		tlsHost = ing.Spec.TLS[0].Hosts[0]
+	}
+	handlers, err := handlersForIngress(ctx, ing, r.Client, r.recorder, tlsHost, logger, dnsName)
+	if err != nil {
+		return false, fmt.Errorf("failed to get handlers for Ingress: %w", err)
+	}
+	if len(handlers) == 0 {
+		logger.Warn("Ingress contains no valid backends")
+		r.recorder.Eventf(ing, corev1.EventTypeWarning, "NoValidBackends", "no valid backends")
+		return svcsChanged, nil
+	}
+
 	if err = r.ensureCertResources(ctx, pg, dnsName, ing); err != nil {
 		return false, fmt.Errorf("error ensuring cert resources: %w", err)
 	}
@@ -322,10 +336,6 @@ func (r *HAIngressReconciler) maybeProvision(ctx context.Context, hostname strin
 		return svcsChanged, nil
 	}
 	ep := ipn.HostPort(fmt.Sprintf("%s:443", dnsName))
-	handlers, err := handlersForIngress(ctx, ing, r.Client, r.recorder, dnsName, logger)
-	if err != nil {
-		return false, fmt.Errorf("failed to get handlers for Ingress: %w", err)
-	}
 	ingCfg := &ipn.ServiceConfig{
 		TCP: map[uint16]*ipn.TCPPortHandler{
 			443: {

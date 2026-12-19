@@ -182,6 +182,9 @@ func Config(ht *health.Tracker, base *tls.Config) *tls.Config {
 
 		// First try doing x509 verification with the system's
 		// root CA pool.
+		if len(cs.PeerCertificates) == 0 {
+			return errors.New("tlsdial: no peer certificates presented")
+		}
 		opts := x509.VerifyOptions{
 			DNSName:       dialedHost,
 			Intermediates: x509.NewCertPool(),
@@ -205,7 +208,7 @@ func Config(ht *health.Tracker, base *tls.Config) *tls.Config {
 			if debug() {
 				log.Printf("tlsdial(extra %q): %v", dialedHost, errExtra)
 			}
-			if errExtra == nil {
+			if errExtra == nil && errSys != nil {
 				atomic.AddInt32(&counterFallbackOK, 1)
 				return nil
 			}
@@ -274,6 +277,9 @@ func SetConfigExpectedCert(c *tls.Config, certDNSName string) {
 	c.InsecureSkipVerify = true
 	c.VerifyConnection = nil
 	c.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if certDNSName == "" {
+			return errors.New("tlsdial: no expected cert name to verify against")
+		}
 		if len(rawCerts) == 0 {
 			return errors.New("no certs presented")
 		}
@@ -382,6 +388,9 @@ func NewTransport() *http.Transport {
 		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			var d tls.Dialer
 			d.Config = Config(nil, nil)
+			if host, _, err := net.SplitHostPort(addr); err == nil {
+				d.Config.ServerName = host
+			}
 			return d.DialContext(ctx, network, addr)
 		},
 	}

@@ -73,6 +73,13 @@ func (b *LocalBackend) doneDeadlockCheck() {
 
 	b.deadlockTimerMu.Lock()
 	defer b.deadlockTimerMu.Unlock()
+	if b.deadlockChecksInFlight.Load() != 0 {
+		return
+	}
+	b.lastDeadlockCheckUnix.Store(0)
+	if b.deadlockChecksInFlight.Load() != 0 {
+		return
+	}
 	if b.deadlockProbeTimer == nil {
 		return
 	}
@@ -83,6 +90,7 @@ func (b *LocalBackend) runDeadlockProbe() {
 	b.deadlockTimerMu.Lock()
 	defer b.deadlockTimerMu.Unlock()
 
+	b.lastDeadlockCheckUnix.Store(0)
 	if b.deadlockChecksInFlight.Load() == 0 {
 		return
 	}

@@ -85,13 +85,33 @@ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, len
 		return 0, err
 	}
 
-	// and make sure we don't delete it while uploading:
-	m.deleter.Remove(baseName)
+	partialName := baseName + id.partialSuffix()
+
+	// Check whether there is an in-progress transfer for the file before
+	// touching the deleter queue or opening the partial file.
+	inFileKey := incomingFileKey{id, baseName}
+	inFile, loaded := m.incomingFiles.LoadOrInit(inFileKey, func() *incomingFile {
+		return &incomingFile{
+			clock:          m.opts.Clock,
+			started:        m.opts.Clock.Now(),
+			size:           length,
+			sendFileNotify: m.opts.SendFileNotify,
+		}
+	})
+	if loaded {
+		return 0, ErrFileExists
+	}
+	defer m.incomingFiles.Delete(inFileKey)
+
+	// Make sure we don't delete the partial file while uploading.
+	wasQueued := m.deleter.Remove(partialName)
 
 	// Create (if not already) the partial file with read-write permissions.
-	partialName := baseName + id.partialSuffix()
 	wc, partialPath, err := m.opts.fileOps.OpenWriter(partialName, offset, 0o666)
 	if err != nil {
+		if wasQueued {
+			m.deleter.Insert(partialName)
+		}
 		return 0, m.redactAndLogError("Create", err)
 	}
 	defer func() {
@@ -101,27 +121,12 @@ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, len
 		}
 	}()
 
-	// Check whether there is an in-progress transfer for the file.
-	inFileKey := incomingFileKey{id, baseName}
-	inFile, loaded := m.incomingFiles.LoadOrInit(inFileKey, func() *incomingFile {
-		inFile := &incomingFile{
-			clock:          m.opts.Clock,
-			started:        m.opts.Clock.Now(),
-			size:           length,
-			sendFileNotify: m.opts.SendFileNotify,
-		}
-		if m.opts.DirectFileMode {
-			inFile.partialPath = partialPath
-		}
-		return inFile
-	})
-
 	inFile.w = wc
-
-	if loaded {
-		return 0, ErrFileExists
+	if m.opts.DirectFileMode {
+		inFile.mu.Lock()
+		inFile.partialPath = partialPath
+		inFile.mu.Unlock()
 	}
-	defer m.incomingFiles.Delete(inFileKey)
 
 	// Record that we have started to receive at least one file.
 	// This is used by the deleter upon a cold-start to scan the directory
@@ -135,7 +140,7 @@ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, len
 	}
 
 	// Copy the contents of the file to the writer.
-	copyLength, err := io.Copy(wc, r)
+	copyLength, err := io.Copy(inFile, r)
 	if err != nil {
 		return 0, m.redactAndLogError("Copy", err)
 	}
@@ -148,16 +153,15 @@ func (m *manager) PutFile(id clientID, baseName string, r io.Reader, offset, len
 
 	fileLength = offset + copyLength
 
-	inFile.mu.Lock()
-	inFile.done = true
-	inFile.mu.Unlock()
-
 	// 6) Finalize (rename/move) the partial into place via FileOps.Rename
 	finalPath, err := m.opts.fileOps.Rename(partialPath, baseName)
 	if err != nil {
 		return 0, m.redactAndLogError("Rename", err)
 	}
+	inFile.mu.Lock()
+	inFile.done = true
 	inFile.finalPath = finalPath
+	inFile.mu.Unlock()
 
 	m.totalReceived.Add(1)
 	m.opts.SendFileNotify()

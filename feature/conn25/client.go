@@ -193,6 +193,10 @@ func (c *client) reserveAddresses(appName string, domain dnsname.FQDN, dst netip
 		if a == nil {
 			break
 		}
+		// The Transit IP is going back to the pool and may be handed out
+		// again, possibly for another connector, so it must stop being
+		// claimed by this assignment's connector.
+		c.deleteTransitConnMappingLocked(a)
 		if a.is4() {
 			c.v4MagicIPPool.returnAddr(a.magic)
 			c.v4TransitIPPool.returnAddr(a.connectorAddr.transit)
@@ -451,8 +455,14 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 		return errStaleGeneration
 	}
 	tip := as.connectorAddr.transit
-	if _, ok := c.assignments.lookupByTransitIP(tip); !ok {
+	cur, ok := c.assignments.lookupByTransitIP(tip)
+	if !ok {
 		return errors.New("transit IP is not already known")
+	}
+	if cur.magic != as.magic || cur.dst != as.dst || cur.domain != as.domain {
+		// as expired while its registration was in flight, and its
+		// Transit IP has since been reissued to another assignment.
+		return errors.New("transit IP has been reassigned")
 	}
 
 	ctips, ok := c.byConnID[connID]
@@ -463,6 +473,24 @@ func (c *client) insertTransitConnMapping(as addrs, connID tailcfg.NodeID) error
 	}
 	ctips.Add(tipp)
 	return nil
+}
+
+// deleteTransitConnMappingLocked removes as's Transit IP from its connector's
+// entry in the byConnID map, if present. c.mu must be held.
+func (c *client) deleteTransitConnMappingLocked(as *addrs) {
+	conn := as.connectorAddr.node
+	if !conn.Valid() {
+		return
+	}
+	ctips, ok := c.byConnID[conn.ID()]
+	if !ok {
+		return
+	}
+	tip := as.connectorAddr.transit
+	ctips.Delete(netip.PrefixFrom(tip, tip.BitLen()))
+	if ctips.Len() == 0 {
+		delete(c.byConnID, conn.ID())
+	}
 }
 
 // lookupTransitIPsByConnID returns a slice containing the transit IPs (as netipPrefix)

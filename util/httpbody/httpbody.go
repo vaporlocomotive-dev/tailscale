@@ -122,8 +122,8 @@ func (b *limitedBody) Read(p []byte) (n int, err error) {
 		// too large, callers only want the error.
 		var probe [1]byte
 		m, err := b.body.Read(probe[:])
-		if m == 0 && err != nil {
-			return 0, err // io.EOF, or the underlying error
+		if m == 0 {
+			return 0, err // nil (caller retries), io.EOF, or the underlying error
 		}
 		b.remain = -1
 		return 0, b.tooLarge()

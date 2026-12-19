@@ -15,14 +15,8 @@ type queue[T any] struct {
 	capacity int // zero means unbounded
 }
 
-// canAppend reports whether a value can be appended to q.vals without
-// shifting values around.
-func (q *queue[T]) canAppend() bool {
-	return q.capacity == 0 || cap(q.vals) < q.capacity || len(q.vals) < cap(q.vals)
-}
-
 func (q *queue[T]) Full() bool {
-	return q.start == 0 && !q.canAppend()
+	return q.capacity > 0 && q.Len() >= q.capacity
 }
 
 func (q *queue[T]) Empty() bool {
@@ -33,18 +27,19 @@ func (q *queue[T]) Len() int {
 	return len(q.vals) - q.start
 }
 
-// Add adds v to the end of the queue. Blocks until append can be
-// done.
+// Add adds v to the end of the queue. Panics if the queue is full.
 func (q *queue[T]) Add(v T) {
-	if !q.canAppend() {
-		if q.start == 0 {
-			panic("Add on a full queue")
-		}
-
+	if q.Full() {
+		panic("Add on a full queue")
+	}
+	if q.vals == nil && q.capacity > 0 {
+		q.vals = make([]T, 0, q.capacity)
+	}
+	if (q.capacity > 0 && len(q.vals) >= q.capacity) ||
+		(q.capacity == 0 && len(q.vals) == cap(q.vals) && q.start > 0 && q.start >= len(q.vals)/2) {
 		// Slide remaining values back to the start of the array.
 		n := copy(q.vals, q.vals[q.start:])
-		toClear := len(q.vals) - n
-		clear(q.vals[len(q.vals)-toClear:])
+		clear(q.vals[n:])
 		q.vals = q.vals[:n]
 		q.start = 0
 	}

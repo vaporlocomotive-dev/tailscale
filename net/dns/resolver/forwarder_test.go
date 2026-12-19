@@ -738,6 +738,19 @@ func TestEDNSBufferSizeTruncation(t *testing.T) {
 	checkMinimalTruncatedResponse(t, resp, response, int(ednsBufferSize), true)
 }
 
+// TestOversizedUpstreamResponseLargeEDNS checks that an upstream UDP response
+// larger than maxResponseBytes, which sendUDP cuts in the middle of a record,
+// is turned into a well-formed truncated response even when the requestor's
+// EDNS buffer is at least as large as the cut message.
+func TestOversizedUpstreamResponseLargeEDNS(t *testing.T) {
+	const domain = "large-dns-response.tailscale.com."
+	_, large := makeLargeResponse(t, domain)
+	request := makeTestRequest(t, domain, dns.TypeA, 4096)
+	port := runDNSServer(t, nil, large, func(bool, []byte) {})
+	resp := mustRunTestQuery(t, request, setupForwarderWithTCPRetriesDisabled(), port)
+	checkMinimalTruncatedResponse(t, resp, large, maxResponseBytes, false)
+}
+
 // checkMinimalTruncatedResponse verifies that got is the minimal truncated
 // form of orig: same header (except for TC and the section counts), same
 // question section, no answer or authority records, at most the OPT RR in the
@@ -1283,6 +1296,37 @@ func TestCheckResponseSizeTruncates(t *testing.T) {
 		if !bytes.Equal(got, response) {
 			t.Errorf("TCP response changed")
 		}
+	})
+
+	// Requests whose OPT RR carries options (e.g. the DNS COOKIE that dig
+	// and BIND send by default) still advertise their EDNS buffer size.
+	cookieRequest := func(t *testing.T, ednsSize uint16) []byte {
+		b := dns.NewBuilder(nil, dns.Header{})
+		b.StartQuestions()
+		b.Question(dns.Question{Name: dns.MustNewName(domain), Type: typeDNSKEY, Class: dns.ClassINET})
+		b.StartAdditionals()
+		b.OPTResource(dns.ResourceHeader{Name: dns.MustNewName("."), Type: dns.TypeOPT, Class: dns.Class(ednsSize)},
+			dns.OPTResource{Options: []dns.Option{{Code: 10, Data: make([]byte, 8)}}})
+		req, err := b.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return req
+	}
+	t.Run("EDNS_with_options_fits_unchanged", func(t *testing.T) {
+		response := makeDNSKEYResponse(t, domain, 4, 200, true, 1232)
+		if len(response) <= 512 || len(response) > 1232 {
+			t.Fatalf("test response is %d bytes, want in (512, 1232]", len(response))
+		}
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), cookieRequest(t, 1232), "udp", logf)
+		if !bytes.Equal(got, response) {
+			t.Errorf("response changed although it fits the advertised EDNS size")
+		}
+	})
+	t.Run("EDNS_with_options_keeps_OPT", func(t *testing.T) {
+		response := makeDNSKEYResponse(t, domain, 6, 200, true, 1232)
+		got := checkResponseSizeAndSetTC(bytes.Clone(response), cookieRequest(t, 1232), "udp", logf)
+		checkMinimalTruncatedResponse(t, got, response, 1232, true)
 	})
 }
 
@@ -2159,11 +2203,9 @@ func TestForwarderNetstackUpstreamTruncated(t *testing.T) {
 	t.Logf("netstack dials udp=%d tcp=%d; upstream saw udp=%v tcp=%v",
 		dials.udp.Load(), dials.tcp.Load(), sawUDP.Load(), sawTCP.Load())
 
-	want := append([]byte(nil), largeResponse[:maxResponseBytes]...)
-	setTCFlagInPacket(want)
-	if !bytes.Equal(got, want) {
-		t.Errorf("invalid response\ngot  (%d): %+v\nwant (%d): %+v", len(got), got, len(want), want)
-	}
+	// The read cut the response mid-record; the client must get a
+	// well-formed minimal truncated response instead of the cut bytes.
+	checkMinimalTruncatedResponse(t, got, largeResponse, maxResponseBytes, false)
 
 	if dials.udp.Load() != 1 {
 		t.Errorf("netstack UDP dials = %d, want 1", dials.udp.Load())
@@ -2817,4 +2859,157 @@ func TestHasConfiguredRouteFor(t *testing.T) {
 	if fwd.HasConfiguredRouteFor("db.any.example.com.") {
 		t.Error("HasConfiguredRouteFor with only an ambient route = true; want false")
 	}
+}
+
+type cancelOnWriteConn struct {
+	net.Conn
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnWriteConn) Write([]byte) (int, error) {
+	c.cancel()
+	return 0, net.ErrClosed
+}
+
+func TestSendTCPDoneQueryNoError(t *testing.T) {
+	req := makeTestRequest(t, "done-tcp.tailscale.com.", dns.TypeA, 0)
+
+	t.Run("cancel_during_read", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		gotQuery := make(chan struct{}, 1)
+		doneSrv := make(chan struct{})
+		defer close(doneSrv)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			var nbuf [2]byte
+			if _, err := io.ReadFull(c, nbuf[:]); err != nil {
+				return
+			}
+			qlen := binary.BigEndian.Uint16(nbuf[:])
+			if _, err := io.ReadFull(c, make([]byte, qlen)); err != nil {
+				return
+			}
+			gotQuery <- struct{}{}
+			<-doneSrv
+		}()
+
+		fwd := newTestForwarder(t, func(f *forwarder) {
+			f.tcpQueryTimeout = 5 * time.Second
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		fq := &forwardQuery{
+			txid:           getTxID(req),
+			packet:         req,
+			family:         "tcp",
+			closeOnCtxDone: new(closePool),
+		}
+		rr := resolverAndDelay{name: &dnstype.Resolver{Addr: ln.Addr().String()}}
+
+		beforeRead := metricDNSFwdTCPErrorRead.Value()
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := fwd.sendTCP(ctx, fq, rr)
+			errCh <- err
+		}()
+		select {
+		case <-gotQuery:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for upstream TCP query")
+		}
+		cancel()
+		fq.closeOnCtxDone.Close()
+		if err := <-errCh; !errors.Is(err, context.Canceled) {
+			t.Fatalf("sendTCP err = %v, want context.Canceled", err)
+		}
+		if got := metricDNSFwdTCPErrorRead.Value() - beforeRead; got != 0 {
+			t.Errorf("dns_query_fwd_tcp_error_read rose by %d for a canceled query; want 0", got)
+		}
+	})
+
+	t.Run("cancel_before_write", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		fwd := newTestForwarder(t, func(f *forwarder) {
+			f.tcpQueryTimeout = 5 * time.Second
+			f.dialer.UseNetstackForIP = func(netip.Addr) bool { return true }
+			f.dialer.NetstackDialTCP = func(context.Context, netip.AddrPort) (net.Conn, error) {
+				return &cancelOnWriteConn{Conn: c1, cancel: cancel}, nil
+			}
+			f.dialer.NetstackDialUDP = func(context.Context, netip.AddrPort) (net.Conn, error) {
+				return nil, errors.New("unused")
+			}
+		})
+		fq := &forwardQuery{
+			txid:           getTxID(req),
+			packet:         req,
+			family:         "tcp",
+			closeOnCtxDone: new(closePool),
+		}
+		rr := resolverAndDelay{name: &dnstype.Resolver{Addr: "127.0.0.1:5353"}}
+
+		beforeWrite := metricDNSFwdTCPErrorWrite.Value()
+		_, err := fwd.sendTCP(ctx, fq, rr)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("sendTCP err = %v, want context.Canceled", err)
+		}
+		if got := metricDNSFwdTCPErrorWrite.Value() - beforeWrite; got != 0 {
+			t.Errorf("dns_query_fwd_tcp_error_write rose by %d for a canceled query; want 0", got)
+		}
+	})
+
+	t.Run("timeout_counts_read_error", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		doneSrv := make(chan struct{})
+		defer close(doneSrv)
+		go func() {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			<-doneSrv
+		}()
+
+		fwd := newTestForwarder(t, func(f *forwarder) {
+			f.tcpQueryTimeout = 50 * time.Millisecond
+		})
+		fq := &forwardQuery{
+			txid:           getTxID(req),
+			packet:         req,
+			family:         "tcp",
+			closeOnCtxDone: new(closePool),
+		}
+		rr := resolverAndDelay{name: &dnstype.Resolver{Addr: ln.Addr().String()}}
+
+		beforeRead := metricDNSFwdTCPErrorRead.Value()
+		_, err = fwd.sendTCP(context.Background(), fq, rr)
+		if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("sendTCP err = %v, want deadline exceeded", err)
+		}
+		if err == nil {
+			t.Fatal("sendTCP succeeded; want deadline exceeded")
+		}
+		if got := metricDNSFwdTCPErrorRead.Value() - beforeRead; got != 1 {
+			t.Errorf("dns_query_fwd_tcp_error_read rose by %d on timeout; want 1", got)
+		}
+	})
 }

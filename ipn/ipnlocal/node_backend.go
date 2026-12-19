@@ -367,6 +367,13 @@ func (nb *nodeBackend) UserByID(id tailcfg.UserID) (_ tailcfg.UserProfileView, o
 	return u, ok
 }
 
+// UserProfiles returns a clone of the live user profiles map.
+func (nb *nodeBackend) UserProfiles() map[tailcfg.UserID]tailcfg.UserProfileView {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	return maps.Clone(nb.userProfiles)
+}
+
 // Peers returns all the current peers in an undefined order.
 func (nb *nodeBackend) Peers() []tailcfg.NodeView {
 	nb.mu.Lock()
@@ -1666,6 +1673,9 @@ func dnsConfigForNetmap(nm *netmap.NetworkMap, peers map[tailcfg.NodeID]tailcfg.
 	}
 
 	if !prefs.CorpDNS() {
+		if nm.DNS.Proxied {
+			dcfg.LocalDomains = magicDNSRootDomains(nm)
+		}
 		return dcfg
 	}
 

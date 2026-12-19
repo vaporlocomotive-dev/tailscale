@@ -534,7 +534,7 @@ type protocolHandlerFunc func(stack.TransportEndpointID, *stack.PacketBuffer) bo
 
 // wrapUDPProtocolHandler wraps the protocol handler we pass to netstack for UDP.
 func (ns *Impl) wrapUDPProtocolHandler(h protocolHandlerFunc) protocolHandlerFunc {
-	return func(tei stack.TransportEndpointID, pb *stack.PacketBuffer) bool {
+	return func(tei stack.TransportEndpointID, pb *stack.PacketBuffer) (handled bool) {
 		addr := tei.LocalAddress
 		ip, ok := netip.AddrFromSlice(addr.AsSlice())
 		if !ok {
@@ -545,9 +545,16 @@ func (ns *Impl) wrapUDPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 		// Dynamically reconfigure ns's subnet addresses as needed for
 		// outbound traffic.
 		ip = ip.Unmap()
+		addedSubnet := false
 		if !ns.isLocalIP(ip) {
 			ns.addSubnetAddress(ip)
+			addedSubnet = true
 		}
+		defer func() {
+			if !handled && addedSubnet {
+				ns.removeSubnetAddress(ip)
+			}
+		}()
 		return h(tei, pb)
 	}
 }
@@ -576,6 +583,7 @@ func (ns *Impl) wrapTCPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 			ns.logf("netstack: could not parse remote address for incoming connection")
 			return false
 		}
+		remoteIP = remoteIP.Unmap()
 
 		// If we have too many in-flight connections for this client, abort
 		// early and don't open a new one.
@@ -598,11 +606,12 @@ func (ns *Impl) wrapTCPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 		tooManyInFlight := inFlight >= maxInFlightConnectionAttemptsPerClient()
 		if !tooManyInFlight {
 			ns.connsInFlightByClient[remoteIP]++
+			// We're handling this packet now; see the comment on the
+			// packetsInFlight field for more details. Only track it when
+			// not dropping for the per-client limit so retries on the
+			// same 4-tuple aren't permanently ignored.
+			ns.packetsInFlight[tei] = struct{}{}
 		}
-
-		// We're handling this packet now; see the comment on the
-		// packetsInFlight field for more details.
-		ns.packetsInFlight[tei] = struct{}{}
 		ns.mu.Unlock()
 
 		if debugNetstack() {
@@ -626,14 +635,14 @@ func (ns *Impl) wrapTCPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 		// and never decrement because we'd never hit the codepath in
 		// acceptTCP, below, or just drop all packets from the same
 		// endpoint due to the packetsInFlight check.
+		addedSubnet := false
 		defer func() {
 			if !handled {
-				ns.mu.Lock()
-				delete(ns.packetsInFlight, tei)
-				ns.connsInFlightByClient[remoteIP]--
-				new := ns.connsInFlightByClient[remoteIP]
-				ns.mu.Unlock()
-				ns.logf("netstack: decrementing connsInFlightByClient[%v] because the packet was not handled; new value is %d", remoteIP, new)
+				newVal := ns.decrementInFlightTCPForward(tei, remoteIP)
+				if addedSubnet {
+					ns.removeSubnetAddress(localIP)
+				}
+				ns.logf("netstack: decrementing connsInFlightByClient[%v] because the packet was not handled; new value is %d", remoteIP, newVal)
 			}
 		}()
 
@@ -641,13 +650,14 @@ func (ns *Impl) wrapTCPProtocolHandler(h protocolHandlerFunc) protocolHandlerFun
 		// outbound traffic.
 		if !ns.isLocalIP(localIP) && !ns.isVIPServiceIP(localIP) {
 			ns.addSubnetAddress(localIP)
+			addedSubnet = true
 		}
 
 		return h(tei, pb)
 	}
 }
 
-func (ns *Impl) decrementInFlightTCPForward(tei stack.TransportEndpointID, remoteAddr netip.Addr) {
+func (ns *Impl) decrementInFlightTCPForward(tei stack.TransportEndpointID, remoteAddr netip.Addr) int {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
 
@@ -656,11 +666,12 @@ func (ns *Impl) decrementInFlightTCPForward(tei stack.TransportEndpointID, remot
 
 	was := ns.connsInFlightByClient[remoteAddr]
 	newVal := was - 1
-	if newVal == 0 {
+	if newVal <= 0 {
 		delete(ns.connsInFlightByClient, remoteAddr) // free up space in the map
-	} else {
-		ns.connsInFlightByClient[remoteAddr] = newVal
+		return 0
 	}
+	ns.connsInFlightByClient[remoteAddr] = newVal
+	return newVal
 }
 
 // LocalBackend is a fake name for *ipnlocal.LocalBackend to avoid an import cycle.
@@ -725,11 +736,18 @@ func (ns *Impl) addSubnetAddress(ip netip.Addr) {
 func (ns *Impl) removeSubnetAddress(ip netip.Addr) {
 	ns.mu.Lock()
 	defer ns.mu.Unlock()
-	ns.connsOpenBySubnetIP[ip]--
+	n := ns.connsOpenBySubnetIP[ip]
+	if n <= 0 {
+		delete(ns.connsOpenBySubnetIP, ip)
+		return
+	}
+	n--
 	// Only unregister address from netstack after last concurrent connection.
-	if ns.connsOpenBySubnetIP[ip] == 0 {
+	if n == 0 {
 		ns.ipstack.RemoveAddress(nicID, tcpip.AddrFromSlice(ip.AsSlice()))
 		delete(ns.connsOpenBySubnetIP, ip)
+	} else {
+		ns.connsOpenBySubnetIP[ip] = n
 	}
 }
 
@@ -1562,7 +1580,7 @@ func (ns *Impl) shouldHandlePing(p *packet.Parsed) (_ netip.Addr, ok bool) {
 	// shouldProcessInbound returns 'true' to say that we should process
 	// all IPv6 packets with a destination address in the 'via' range, so
 	// check before we check the "ProcessSubnets" boolean below.
-	if viaRange.Contains(destIP) {
+	if !ns.isLocalIP(destIP) && viaRange.Contains(destIP) {
 		// The input echo request was to a 4via6 address, which we cannot
 		// simply ping as-is from this process. Translate the destination to an
 		// IPv4 address, so that our relayed ping (in userPing) is pinging the
@@ -1644,12 +1662,15 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 	clientRemoteAddrPort := netip.AddrPortFrom(clientRemoteIP, clientRemotePort)
 
 	dialIP := netaddrIPFromNetstackIP(reqDetails.LocalAddress)
+	// Preserve the original destination IP (e.g. 4via6 address) for subnet
+	// address reference counting before UnmapVia rewrites dialIP.
+	subnetIP := dialIP
 	isTailscaleIP := tsaddr.IsTailscaleIP(dialIP)
 	isLocal := ns.isLocalIP(dialIP) // i.e. not a subnet routed or 4via6 target
 
 	dstAddrPort := netip.AddrPortFrom(dialIP, reqDetails.LocalPort)
 
-	isVia := viaRange.Contains(dialIP)
+	isVia := !isLocal && viaRange.Contains(dialIP)
 	var viaIP netip.Addr
 	if isVia {
 		isTailscaleIP = false
@@ -1661,7 +1682,7 @@ func (ns *Impl) acceptTCP(r *tcp.ForwarderRequest) {
 		if !isTailscaleIP {
 			// if this is a subnet IP, we added this in before the TCP handshake
 			// so netstack is happy TCP-handshaking as a subnet IP
-			ns.removeSubnetAddress(dialIP)
+			ns.removeSubnetAddress(subnetIP)
 		}
 	}()
 
@@ -2016,20 +2037,30 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 	if debugNetstack() {
 		ns.logf("[v2] UDP ForwarderRequest: %v", stringifyTEI(sess))
 	}
+	origDstIP := netaddrIPFromNetstackIP(sess.LocalAddress)
+	removeAddedSubnet := func() {
+		if origDstIP.IsValid() && !ns.isLocalIP(origDstIP) {
+			ns.removeSubnetAddress(origDstIP)
+		}
+	}
+
 	var wq waiter.Queue
 	ep, err := r.CreateEndpoint(&wq)
 	if err != nil {
 		ns.logf("acceptUDP: could not create endpoint: %v", err)
+		removeAddedSubnet()
 		return
 	}
 	dstAddr, ok := ipPortOfNetstackAddr(sess.LocalAddress, sess.LocalPort)
 	if !ok {
 		ep.Close()
+		removeAddedSubnet()
 		return
 	}
 	srcAddr, ok := ipPortOfNetstackAddr(sess.RemoteAddress, sess.RemotePort)
 	if !ok {
 		ep.Close()
+		removeAddedSubnet()
 		return
 	}
 
@@ -2038,7 +2069,10 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 		switch {
 		case dstAddr.Port() == 53:
 			c := gonet.NewUDPConn(&wq, ep)
-			go ns.handleMagicDNSUDP(srcAddr, c)
+			go func() {
+				defer removeAddedSubnet()
+				ns.handleMagicDNSUDP(srcAddr, c)
+			}()
 			return
 		case ns.isLoopbackPort(dstAddr.Port()):
 			if dst == serviceIPv6 {
@@ -2048,6 +2082,7 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 			}
 		default:
 			ep.Close()
+			removeAddedSubnet()
 			return // Only MagicDNS and loopback traffic runs on the service IPs for now.
 		}
 	}
@@ -2057,6 +2092,7 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 		if intercept {
 			if h == nil {
 				ep.Close()
+				removeAddedSubnet()
 				return
 			}
 			go h(gonet.NewUDPConn(&wq, ep))
@@ -2064,8 +2100,12 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
 		}
 	}
 
+	var subnetIP netip.Addr
+	if origDstIP.IsValid() && !ns.isLocalIP(origDstIP) {
+		subnetIP = origDstIP
+	}
 	c := gonet.NewUDPConn(&wq, ep)
-	go ns.forwardUDP(c, srcAddr, dstAddr)
+	go ns.forwardUDPWithSubnet(c, srcAddr, dstAddr, subnetIP)
 }
 
 // Buffer pool for forwarding UDP packets. Implementations are advised not to
@@ -2120,37 +2160,57 @@ func (ns *Impl) handleMagicDNSUDP(srcAddr netip.AddrPort, c *gonet.UDPConn) {
 // 127.0.0.1, or any other IP (from an advertised subnet), in which case we
 // proxy to it directly.
 func (ns *Impl) forwardUDP(client *gonet.UDPConn, clientAddr, dstAddr netip.AddrPort) {
+	origDstIP := dstAddr.Addr().Unmap()
+	var subnetIP netip.Addr
+	if origDstIP.IsValid() && !ns.isLocalIP(origDstIP) && origDstIP != ipv4Loopback && origDstIP != ipv6Loopback {
+		subnetIP = origDstIP
+	}
+	ns.forwardUDPWithSubnet(client, clientAddr, dstAddr, subnetIP)
+}
+
+func (ns *Impl) forwardUDPWithSubnet(client *gonet.UDPConn, clientAddr, dstAddr netip.AddrPort, subnetIP netip.Addr) {
 	port, srcPort := dstAddr.Port(), clientAddr.Port()
 	if debugNetstack() {
 		ns.logf("[v2] netstack: forwarding incoming UDP connection on port %v", port)
 	}
 
+	origDstIP := dstAddr.Addr().Unmap()
+	isLocal := ns.isLocalIP(origDstIP)
+	isLoopback := origDstIP == ipv4Loopback || origDstIP == ipv6Loopback
+
+	started := false
+	defer func() {
+		if !started {
+			client.Close()
+			if subnetIP.IsValid() {
+				ns.removeSubnetAddress(subnetIP)
+			}
+		}
+	}()
+
 	var backendListenAddr *net.UDPAddr
 	var backendRemoteAddr *net.UDPAddr
-	isLocal := ns.isLocalIP(dstAddr.Addr())
-	isLoopback := dstAddr.Addr() == ipv4Loopback || dstAddr.Addr() == ipv6Loopback
 	if isLocal {
 		backendRemoteAddr = &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(port)}
 		backendListenAddr = &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(srcPort)}
 	} else if isLoopback {
 		ip := net.IP(ipv4Loopback.AsSlice())
-		if dstAddr.Addr() == ipv6Loopback {
+		if origDstIP == ipv6Loopback {
 			ip = ipv6Loopback.AsSlice()
 		}
 		backendRemoteAddr = &net.UDPAddr{IP: ip, Port: int(port)}
 		backendListenAddr = &net.UDPAddr{IP: ip, Port: int(srcPort)}
 	} else {
-		if dstIP := dstAddr.Addr(); viaRange.Contains(dstIP) {
-			if !ns.shouldForwardToVia(dstIP) {
+		if viaRange.Contains(origDstIP) {
+			if !ns.shouldForwardToVia(origDstIP) {
 				// Close the client endpoint: the guard is attacker-triggerable
 				// per packet, so a bare return would leak gVisor endpoints.
 				metricViaHostScopedDrop.Add(1)
 				ns.logf("netstack: dropping UDP flow to host-scoped 4via6 target %v from %v",
-					netip.AddrPortFrom(tsaddr.UnmapVia(dstIP), dstAddr.Port()), clientAddr)
-				client.Close()
+					netip.AddrPortFrom(tsaddr.UnmapVia(origDstIP), dstAddr.Port()), clientAddr)
 				return
 			}
-			dstAddr = netip.AddrPortFrom(tsaddr.UnmapVia(dstIP), dstAddr.Port())
+			dstAddr = netip.AddrPortFrom(tsaddr.UnmapVia(origDstIP), dstAddr.Port())
 		}
 		backendRemoteAddr = net.UDPAddrFromAddrPort(dstAddr)
 		if dstAddr.Addr().Is4() {
@@ -2179,6 +2239,7 @@ func (ns *Impl) forwardUDP(client *gonet.UDPConn, clientAddr, dstAddr netip.Addr
 	if isLocal {
 		if err := ns.pm.RegisterIPPortIdentity("udp", backendLocalIPPort, clientAddr.Addr()); err != nil {
 			ns.logf("netstack: could not register UDP mapping %s: %v", backendLocalIPPort, err)
+			backendConn.Close()
 			return
 		}
 	}
@@ -2206,13 +2267,17 @@ func (ns *Impl) forwardUDP(client *gonet.UDPConn, clientAddr, dstAddr netip.Addr
 	extend := func() {
 		timer.Reset(idleTimeout)
 	}
+	started = true
 	startPacketCopy(ctx, cancel, client, net.UDPAddrFromAddrPort(clientAddr), backendConn, ns.logf, extend)
 	startPacketCopy(ctx, cancel, backendConn, backendRemoteAddr, client, ns.logf, extend)
-	if isLocal {
+	if subnetIP.IsValid() {
 		// Wait for the copies to be done before decrementing the
 		// subnet address count to potentially remove the route.
 		<-ctx.Done()
-		ns.removeSubnetAddress(dstAddr.Addr())
+		timer.Stop()
+		client.Close()
+		backendConn.Close()
+		ns.removeSubnetAddress(subnetIP)
 	}
 }
 

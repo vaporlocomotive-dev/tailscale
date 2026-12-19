@@ -94,8 +94,19 @@ func (b *Bus) Client(name string) *Client {
 	}
 	b.clientsMu.Lock()
 	defer b.clientsMu.Unlock()
+	if b.clients == nil {
+		ret.pub = nil
+		ret.stop.Stop()
+		return ret
+	}
 	b.clients.Add(ret)
 	return ret
+}
+
+func (b *Bus) deleteClient(c *Client) {
+	b.clientsMu.Lock()
+	defer b.clientsMu.Unlock()
+	b.clients.Delete(c)
 }
 
 // Debugger returns the debugging facility for the bus.
@@ -121,11 +132,12 @@ func (b *Bus) Close() {
 	b.router.StopAndWait()
 
 	b.clientsMu.Lock()
-	defer b.clientsMu.Unlock()
-	for c := range b.clients {
+	clients := b.clients
+	b.clients = nil
+	b.clientsMu.Unlock()
+	for c := range clients {
 		c.Close()
 	}
-	b.clients = nil
 }
 
 func (b *Bus) pump(ctx context.Context) {

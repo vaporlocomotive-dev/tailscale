@@ -4516,3 +4516,150 @@ func TestTailnet(t *testing.T) {
 		}
 	})
 }
+
+func TestListenFunnelWithTUN(t *testing.T) {
+	if !buildfeatures.HasServe {
+		t.Skip("requires Serve")
+	}
+	tstest.ResourceCheck(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	controlURL, control := startControl(t)
+	s1, _, _ := startServer(t, ctx, controlURL, "s1")
+	sIngress, sIngressIP, sIngressKey := startServer(t, ctx, controlURL, "ingress")
+
+	tmp := filepath.Join(t.TempDir(), "s2")
+	must.Do(os.MkdirAll(tmp, 0o755))
+	s2 := &Server{
+		Dir:        tmp,
+		ControlURL: controlURL,
+		Hostname:   "s2",
+		Store:      new(mem.Store),
+		Ephemeral:  true,
+		Tun:        newChanTUN(),
+	}
+	if *verboseNodes {
+		s2.Logf = t.Logf
+	}
+	t.Cleanup(func() { s2.Close() })
+	s2status, err := s2.Up(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.lb.ForTest().ConfigureCerts(testCertRoot.getCert)
+	s2ip4 := s2status.TailscaleIPs[0]
+
+	control.SetUnsignedPeerAPIOnly(sIngressKey, true)
+	lc2 := must.Get(s2.LocalClient())
+	if err := tstest.WaitFor(10*time.Second, func() error {
+		res, err := lc2.WhoIs(ctx, sIngressIP.String())
+		if err != nil {
+			return err
+		}
+		if !res.Node.UnsignedPeerAPIOnly {
+			return errors.New("s2 does not yet see ingress as UnsignedPeerAPIOnly")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForPeerReachable(t, s1, s2.lb.NodeKey())
+	waitForPeerReachable(t, s2, s1.lb.NodeKey())
+
+	// FunnelOnly listener and tailnet-only listener must coexist on :443 in TUN mode.
+	lnFunnelOnly, err := s2.ListenFunnel("tcp", ":443", FunnelOnly())
+	if err != nil {
+		t.Fatalf("ListenFunnel(:443, FunnelOnly): %v", err)
+	}
+	defer lnFunnelOnly.Close()
+
+	lnTailnet, err := s2.Listen("tcp", ":443")
+	if err != nil {
+		t.Fatalf("Listen(:443) alongside FunnelOnly: %v", err)
+	}
+	defer lnTailnet.Close()
+
+	lnBoth, err := s2.ListenFunnel("tcp", ":8080")
+	if err != nil {
+		t.Fatalf("ListenFunnel(:8080): %v", err)
+	}
+	defer lnBoth.Close()
+
+	serveBody := func(ln net.Listener, body string) {
+		srv := &http.Server{
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, body)
+			}),
+		}
+		t.Cleanup(func() { srv.Close() })
+		go srv.Serve(ln)
+	}
+	serveBody(lnFunnelOnly, "funnel-only")
+	serveBody(lnBoth, "both")
+
+	go func() {
+		for {
+			c, err := lnTailnet.Accept()
+			if err != nil {
+				return
+			}
+			c.Write([]byte("tailnet-only"))
+			c.Close()
+		}
+	}()
+
+	getBody := func(dial func(context.Context, string, string) (net.Conn, error), url string) string {
+		t.Helper()
+		tr := &http.Transport{
+			DialContext:     dial,
+			TLSClientConfig: &tls.Config{RootCAs: testCertRoot.Pool()},
+		}
+		defer tr.CloseIdleConnections()
+		c := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+		resp, err := c.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("ReadAll %s: %v", url, err)
+		}
+		return string(b)
+	}
+
+	// 1. FunnelOnly :443 accepts Funnel ingress traffic.
+	if got := getBody(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialIngressConn(sIngress, s2, addr)
+	}, "https://s2.tail-scale.ts.net:443"); got != "funnel-only" {
+		t.Errorf("FunnelOnly :443 via ingress = %q, want %q", got, "funnel-only")
+	}
+
+	// 2. Direct tailnet dial to :443 hits lnTailnet, not lnFunnelOnly.
+	tc, err := s1.Dial(ctx, "tcp", net.JoinHostPort(s2ip4.String(), "443"))
+	if err != nil {
+		t.Fatalf("tailnet Dial :443: %v", err)
+	}
+	tc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	tb, err := io.ReadAll(tc)
+	tc.Close()
+	if err != nil {
+		t.Fatalf("ReadAll tailnet :443: %v", err)
+	}
+	if string(tb) != "tailnet-only" {
+		t.Errorf("tailnet :443 = %q, want %q", string(tb), "tailnet-only")
+	}
+
+	// 3. Default ListenFunnel :8080 accepts both Funnel ingress and tailnet traffic.
+	if got := getBody(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialIngressConn(sIngress, s2, addr)
+	}, "https://s2.tail-scale.ts.net:8080"); got != "both" {
+		t.Errorf("ListenFunnel :8080 via ingress = %q, want %q", got, "both")
+	}
+	if got := getBody(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return s1.Dial(ctx, network, net.JoinHostPort(s2ip4.String(), "8080"))
+	}, "https://s2.tail-scale.ts.net:8080"); got != "both" {
+		t.Errorf("ListenFunnel :8080 via tailnet = %q, want %q", got, "both")
+	}
+}

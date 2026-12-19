@@ -5,6 +5,7 @@ package tka
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"reflect"
 	"testing"
 
@@ -624,4 +625,62 @@ func sigChainLength(s NodeKeySignature) int {
 		return 1 + sigChainLength(*s.Nested)
 	}
 	return 1
+}
+
+func TestSignByCredentialAndDecodeWrappedAuthkeyValidation(t *testing.T) {
+	t.Run("nil_privkey", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("SignByCredential panicked on nil privKey: %v", r)
+			}
+		}()
+		if _, err := SignByCredential(nil, &NodeKeySignature{SigKind: SigCredential}, key.NewNode().Public()); err == nil {
+			t.Fatal("SignByCredential succeeded with nil privKey; want error")
+		}
+	})
+
+	t.Run("nil_wrapped_sig", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("SignByCredential panicked on nil wrapped sig: %v", r)
+			}
+		}()
+		if _, err := SignByCredential(make([]byte, ed25519.PrivateKeySize), nil, key.NewNode().Public()); err == nil {
+			t.Fatal("SignByCredential succeeded with nil wrapped sig; want error")
+		}
+	})
+
+	t.Run("decode_wrapped_authkey_short_priv_nil_logf", func(t *testing.T) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("DecodeWrappedAuthkey panicked: %v", r)
+			}
+		}()
+		sigRaw := (&NodeKeySignature{SigKind: SigCredential}).Serialize()
+		shortPriv := base64.RawStdEncoding.EncodeToString([]byte("short"))
+		wrapped := "tskey-auth-test--TL" + base64.RawStdEncoding.EncodeToString(sigRaw) + "-" + shortPriv
+		_, isWrapped, _, _ := DecodeWrappedAuthkey(wrapped, nil)
+		if isWrapped {
+			t.Fatal("DecodeWrappedAuthkey returned isWrapped=true for short private key; want false")
+		}
+	})
+
+	t.Run("trim_rotation_missing_base_signature", func(t *testing.T) {
+		tlPriv := key.NewTLPrivate()
+		pub, _ := key.NewNode().Public().MarshalBinary()
+		var sig NodeKeySignature
+		cur := &sig
+		for i := range 16 {
+			cur.SigKind = SigRotation
+			cur.Pubkey = pub
+			if i < 15 {
+				next := &NodeKeySignature{}
+				cur.Nested = next
+				cur = next
+			}
+		}
+		if _, err := maybeTrimRotationSignatureChain(sig, tlPriv); err == nil {
+			t.Fatal("maybeTrimRotationSignatureChain succeeded without base signature; want error")
+		}
+	})
 }

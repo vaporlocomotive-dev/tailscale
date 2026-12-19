@@ -532,6 +532,33 @@ func TestDNSConfigForNetmap(t *testing.T) {
 				`[unexpected] non-FQDN route suffix "` + strings.Repeat("a", 64) + `.com"`,
 			}, "\n") + "\n",
 		},
+		{
+			name: "magicdns_no_corp_dns",
+			nm: &netmap.NetworkMap{
+				SelfNode: (&tailcfg.Node{
+					Name: "host.some.domain.net.",
+				}).View(),
+				DNS: tailcfg.DNSConfig{
+					Proxied: true,
+				},
+			},
+			prefs: &ipn.Prefs{
+				CorpDNS: false,
+			},
+			want: &dns.Config{
+				AcceptDNS: false,
+				Hosts:     map[dnsname.FQDN][]netip.Addr{},
+				Routes:    map[dnsname.FQDN][]*dnstype.Resolver{},
+				LocalDomains: magicDNSRootDomains(&netmap.NetworkMap{
+					SelfNode: (&tailcfg.Node{
+						Name: "host.some.domain.net.",
+					}).View(),
+					DNS: tailcfg.DNSConfig{
+						Proxied: true,
+					},
+				}),
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

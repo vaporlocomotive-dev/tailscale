@@ -5882,3 +5882,108 @@ func TestLowOrderDiscoKey(t *testing.T) {
 		}
 	})
 }
+
+func TestUpsertPeerDiscoRotationDropsDiscoInfo(t *testing.T) {
+	hasDiscoInfo := func(c *Conn, dk key.DiscoPublic) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		_, ok := c.discoInfo[dk]
+		return ok
+	}
+	populateDiscoInfo := func(t *testing.T, c *Conn, dk key.DiscoPublic) {
+		t.Helper()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if di := c.discoInfoForKnownPeerLocked(dk); di == nil {
+			t.Fatalf("discoInfoForKnownPeerLocked(%v) returned nil", dk.ShortString())
+		}
+	}
+
+	t.Run("upsert_rotates_disco_key", func(t *testing.T) {
+		c := newTestConn(t)
+		c.SetPrivateKey(key.NewNode())
+
+		k1 := key.NewDisco().Public()
+		k2 := key.NewDisco().Public()
+		p1 := &tailcfg.Node{
+			ID:        1,
+			Key:       key.NewNode().Public(),
+			DiscoKey:  k1,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		p2 := &tailcfg.Node{
+			ID:        2,
+			Key:       key.NewNode().Public(),
+			DiscoKey:  k1,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+		}
+		c.UpsertPeer(p1.View())
+		c.UpsertPeer(p2.View())
+		populateDiscoInfo(t, c, k1)
+
+		// Rotating p1 while p2 still uses k1 must keep discoInfo[k1].
+		p1.DiscoKey = k2
+		c.UpsertPeer(p1.View())
+		if !hasDiscoInfo(c, k1) {
+			t.Errorf("discoInfo[k1] dropped while peer 2 still references k1")
+		}
+
+		// Rotating p2 off k1 leaves k1 unreferenced, so discoInfo[k1] must be dropped.
+		p2.DiscoKey = k2
+		c.UpsertPeer(p2.View())
+		if hasDiscoInfo(c, k1) {
+			t.Errorf("discoInfo[k1] leaked after no peer references k1")
+		}
+	})
+
+	t.Run("remove_peer_drops_tsmp_disco_key", func(t *testing.T) {
+		c := newTestConn(t)
+		c.SetPrivateKey(key.NewNode())
+
+		kCtrl := key.NewDisco().Public()
+		kTSMP := key.NewDisco().Public()
+		p := &tailcfg.Node{
+			ID:        1,
+			Key:       key.NewNode().Public(),
+			DiscoKey:  kCtrl,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		c.UpsertPeer(p.View())
+		populateDiscoInfo(t, c, kCtrl)
+		c.HandleDiscoKeyAdvertisement(p.View(), packet.TSMPDiscoKeyAdvertisement{Key: kTSMP})
+		if !hasDiscoInfo(c, kTSMP) {
+			t.Fatalf("expected discoInfo[kTSMP] after HandleDiscoKeyAdvertisement")
+		}
+
+		c.RemovePeer(1)
+		if hasDiscoInfo(c, kCtrl) {
+			t.Errorf("discoInfo[kCtrl] leaked after RemovePeer")
+		}
+		if hasDiscoInfo(c, kTSMP) {
+			t.Errorf("discoInfo[kTSMP] leaked after RemovePeer")
+		}
+	})
+
+	t.Run("upsert_rotates_node_key", func(t *testing.T) {
+		c := newTestConn(t)
+		c.SetPrivateKey(key.NewNode())
+
+		kOld := key.NewDisco().Public()
+		kNew := key.NewDisco().Public()
+		p := &tailcfg.Node{
+			ID:        1,
+			Key:       key.NewNode().Public(),
+			DiscoKey:  kOld,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
+		}
+		c.UpsertPeer(p.View())
+		populateDiscoInfo(t, c, kOld)
+
+		p.Key = key.NewNode().Public()
+		p.DiscoKey = kNew
+		c.UpsertPeer(p.View())
+		if hasDiscoInfo(c, kOld) {
+			t.Errorf("discoInfo[kOld] leaked after node key rotation via UpsertPeer")
+		}
+	})
+}

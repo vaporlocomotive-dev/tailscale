@@ -79,9 +79,15 @@ func (b *Backoff) BackOff(ctx context.Context, err error) {
 		return
 	}
 
-	b.n++
 	// n^2 backoff timer is a little smoother than the
 	// common choice of 2^n.
+	//
+	// Stop growing n once the delay reaches maxBackoff, so that a
+	// long-failing caller can't overflow n*n*initialBackoff into a
+	// negative (immediate) delay.
+	if time.Duration(b.n*b.n)*b.initialBackoff < b.maxBackoff {
+		b.n++
+	}
 	d := min(time.Duration(b.n*b.n)*b.initialBackoff, b.maxBackoff)
 	// Randomize the delay between 0.5-1.5 x d, in order
 	// to prevent accidental "thundering herd" problems.

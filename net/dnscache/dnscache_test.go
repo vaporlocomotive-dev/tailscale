@@ -700,3 +700,70 @@ func TestDialerLeavesCachedIPsUnmodified(t *testing.T) {
 		t.Errorf("cached IPs = %v; want %v", got, dnsAnswer)
 	}
 }
+
+func TestDialerRaceDialPreservesNetwork(t *testing.T) {
+	r := &Resolver{
+		SingleHost: "multi.example",
+		SingleHostStaticResult: []netip.Addr{
+			netip.MustParseAddr("1.2.3.4"),
+			netip.MustParseAddr("5.6.7.8"),
+		},
+	}
+
+	for _, wantNet := range []string{"tcp4", "udp"} {
+		t.Run(wantNet, func(t *testing.T) {
+			gotNet := make(chan string, 2)
+			fwd := func(ctx context.Context, network, address string) (net.Conn, error) {
+				gotNet <- network
+				c1, c2 := net.Pipe()
+				c2.Close()
+				return c1, nil
+			}
+			addr := "multi.example:443"
+			if wantNet == "udp" {
+				addr = "multi.example:53"
+			}
+			c, err := Dialer(fwd, r)(t.Context(), wantNet, addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Close()
+			if got := <-gotNet; got != wantNet {
+				t.Fatalf("fwd network = %q; want %q", got, wantNet)
+			}
+		})
+	}
+}
+
+func TestSingleHostStaticResultUnmapAndEmpty(t *testing.T) {
+	t.Run("unmaps_4in6", func(t *testing.T) {
+		r := &Resolver{
+			SingleHost:             "example.com",
+			SingleHostStaticResult: []netip.Addr{netip.MustParseAddr("::ffff:1.2.3.4")},
+		}
+		ip, ip6, all, err := r.LookupIP(t.Context(), "example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantIP := netip.MustParseAddr("1.2.3.4")
+		if ip != wantIP || !ip.Is4() {
+			t.Errorf("ip = %v (Is4=%v); want %v (Is4=true)", ip, ip.Is4(), wantIP)
+		}
+		if ip6.IsValid() {
+			t.Errorf("ip6 = %v; want invalid", ip6)
+		}
+		if len(all) != 1 || all[0] != wantIP || !all[0].Is4() {
+			t.Errorf("all = %v; want [%v]", all, wantIP)
+		}
+	})
+
+	t.Run("empty_non_nil_errors", func(t *testing.T) {
+		r := &Resolver{
+			SingleHost:             "example.com",
+			SingleHostStaticResult: []netip.Addr{},
+		}
+		if _, _, _, err := r.LookupIP(t.Context(), "example.com"); err == nil {
+			t.Fatal("LookupIP succeeded with empty SingleHostStaticResult; want error")
+		}
+	})
+}

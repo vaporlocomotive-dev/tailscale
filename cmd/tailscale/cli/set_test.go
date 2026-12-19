@@ -150,3 +150,39 @@ func TestSetDefaultsMatchUpDefaults(t *testing.T) {
 		}
 	})
 }
+
+func TestShouldWarnOnAdvertiseRoutesForSet(t *testing.T) {
+	t.Run("advertise-exit-node", func(t *testing.T) {
+		routes, err := calcAdvertiseRoutesForSet(true, false, &ipn.Prefs{}, setArgsT{advertiseDefaultRoute: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mp := &ipn.MaskedPrefs{
+			Prefs:              ipn.Prefs{AdvertiseRoutes: routes},
+			AdvertiseRoutesSet: true,
+		}
+		if !shouldWarnOnAdvertiseRoutes(&mp.Prefs) {
+			t.Errorf("shouldWarnOnAdvertiseRoutes = false after --advertise-exit-node, want true")
+		}
+	})
+
+	t.Run("advertise-routes", func(t *testing.T) {
+		routes, err := calcAdvertiseRoutesForSet(false, true, &ipn.Prefs{}, setArgsT{advertiseRoutes: "10.0.0.0/24"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mp := &ipn.MaskedPrefs{
+			Prefs:              ipn.Prefs{AdvertiseRoutes: routes},
+			AdvertiseRoutesSet: true,
+		}
+		if !shouldWarnOnAdvertiseRoutes(&mp.Prefs) {
+			t.Errorf("shouldWarnOnAdvertiseRoutes = false after --advertise-routes, want true")
+		}
+	})
+
+	t.Run("no-routes-or-connector", func(t *testing.T) {
+		if shouldWarnOnAdvertiseRoutes(&ipn.Prefs{}) {
+			t.Errorf("shouldWarnOnAdvertiseRoutes = true on empty prefs, want false")
+		}
+	})
+}

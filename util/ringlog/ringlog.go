@@ -26,7 +26,7 @@ type RingLog[T any] struct {
 //
 // It does nothing if rb is nil.
 func (rb *RingLog[T]) Add(t T) {
-	if rb == nil {
+	if rb == nil || rb.max <= 0 {
 		return
 	}
 	rb.mu.Lock()

@@ -421,6 +421,9 @@ func maybeTrimRotationSignatureChain(sig NodeKeySignature, priv key.TLPrivate) (
 
 	// Create a new rotation signature chain, starting with the original
 	// direct signature.
+	if nested == nil {
+		return sig, errors.New("rotation signature missing base signature")
+	}
 	var err error
 	result := nested // original direct signature
 	for i := maxPrevKeys - 2; i >= 0; i-- {
@@ -440,8 +443,14 @@ func maybeTrimRotationSignatureChain(sig NodeKeySignature, priv key.TLPrivate) (
 // signing authority delegated by a SigCredential signature. This is used by
 // wrapped auth keys.
 func SignByCredential(privKey []byte, wrapped *NodeKeySignature, nodeKey key.NodePublic) (tkatype.MarshaledSignature, error) {
+	if wrapped == nil {
+		return nil, errors.New("wrapped signature is nil")
+	}
 	if wrapped.SigKind != SigCredential {
 		return nil, fmt.Errorf("wrapped signature must be a credential, got %v", wrapped.SigKind)
+	}
+	if len(privKey) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("bad private key length: %d", len(privKey))
 	}
 
 	nk, err := nodeKey.MarshalBinary()
@@ -465,6 +474,9 @@ func SignByCredential(privKey []byte, wrapped *NodeKeySignature, nodeKey key.Nod
 // If the authkey is wrapped, isWrapped returns true, along with the wrapping signature
 // and private key.
 func DecodeWrappedAuthkey(wrappedAuthKey string, logf logger.Logf) (authKey string, isWrapped bool, sig *NodeKeySignature, priv ed25519.PrivateKey) {
+	if logf == nil {
+		logf = logger.Discard
+	}
 	authKey, suffix, found := strings.Cut(wrappedAuthKey, "--TL")
 	if !found {
 		return wrappedAuthKey, false, nil, nil
@@ -484,6 +496,10 @@ func DecodeWrappedAuthkey(wrappedAuthKey string, logf logger.Logf) (authKey stri
 	rawPriv, err := base64.RawStdEncoding.DecodeString(privBytes)
 	if err != nil {
 		logf("decoding wrapped auth-key: priv decode: %v", err)
+		return wrappedAuthKey, false, nil, nil
+	}
+	if len(rawPriv) != ed25519.PrivateKeySize {
+		logf("decoding wrapped auth-key: bad private key length: %d", len(rawPriv))
 		return wrappedAuthKey, false, nil, nil
 	}
 

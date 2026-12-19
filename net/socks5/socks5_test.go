@@ -755,3 +755,192 @@ func TestTCPBackendResetMidResponse(t *testing.T) {
 		t.Fatal("timeout waiting for Conn.Run")
 	}
 }
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "tcp" }
+func (a fakeAddr) String() string  { return string(a) }
+
+type badLocalAddrConn struct {
+	net.Conn
+	local net.Addr
+	ioMu  sync.Mutex
+	used  bool
+}
+
+func (c *badLocalAddrConn) LocalAddr() net.Addr { return c.local }
+func (c *badLocalAddrConn) Read(p []byte) (int, error) {
+	c.ioMu.Lock()
+	c.used = true
+	c.ioMu.Unlock()
+	return 0, io.EOF
+}
+func (c *badLocalAddrConn) Write(p []byte) (int, error) {
+	c.ioMu.Lock()
+	c.used = true
+	c.ioMu.Unlock()
+	return 0, io.ErrClosedPipe
+}
+func (c *badLocalAddrConn) Close() error { return nil }
+
+func TestTCPBindMarshalErrorDoesNotPipe(t *testing.T) {
+	backend := &badLocalAddrConn{
+		local: fakeAddr(strings.Repeat("a", 256) + ":80"),
+	}
+	srv := &Server{
+		Dialer: func(context.Context, string, string) (net.Conn, error) {
+			return backend, nil
+		},
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	runErr := runOneTCPConn(t, ln, srv)
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte{socks5Version, 1, noAuthRequired}); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(conn, greet[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte{socks5Version, byte(connect), 0, byte(ipv4), 127, 0, 0, 1, 0, 80}); err != nil {
+		t.Fatal(err)
+	}
+	var reply [10]byte
+	if _, err := io.ReadFull(conn, reply[:]); err != nil {
+		t.Fatal(err)
+	}
+	wantReply := [10]byte{socks5Version, byte(generalFailure), 0, byte(ipv4), 0, 0, 0, 0, 0, 0}
+	if reply != wantReply {
+		t.Fatalf("reply = %v; want %v", reply, wantReply)
+	}
+
+	select {
+	case err := <-runErr:
+		if err == nil {
+			t.Fatal("Conn.Run returned nil after bind marshal error; want non-nil error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Conn.Run hung piping after bind marshal error")
+	}
+	backend.ioMu.Lock()
+	used := backend.used
+	backend.ioMu.Unlock()
+	if used {
+		t.Fatal("backend conn Read/Write was called after bind marshal error")
+	}
+}
+
+func TestRunAuthMismatchReturnsError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	runErr := runOneTCPConn(t, ln, &Server{Username: "u", Password: "p"})
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte{socks5Version, 1, passwordAuth}); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(conn, greet[:]); err != nil {
+		t.Fatal(err)
+	}
+	if greet != [2]byte{socks5Version, passwordAuth} {
+		t.Fatalf("greet = %v; want [5 2]", greet)
+	}
+	if _, err := conn.Write([]byte{passwordAuthVersion, 1, 'u', 1, 'x'}); err != nil {
+		t.Fatal(err)
+	}
+	var authReply [2]byte
+	if _, err := io.ReadFull(conn, authReply[:]); err != nil {
+		t.Fatal(err)
+	}
+	if authReply != [2]byte{1, 1} {
+		t.Fatalf("authReply = %v; want [1 1]", authReply)
+	}
+
+	if err := <-runErr; err == nil {
+		t.Fatal("Conn.Run returned nil on credential mismatch; want error")
+	}
+}
+
+func TestParseClientRequestRejectsBadVersionAndUnsupportedAddrType(t *testing.T) {
+	t.Run("bad_version", func(t *testing.T) {
+		_, err := parseClientRequest(bytes.NewReader([]byte{0x04, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80}))
+		if err == nil {
+			t.Fatal("parseClientRequest accepted SOCKS version 0x04; want error")
+		}
+	})
+
+	t.Run("unsupported_addr_type_reply", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		runErr := runOneTCPConn(t, ln, &Server{})
+
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		if _, err := conn.Write([]byte{socks5Version, 1, noAuthRequired}); err != nil {
+			t.Fatal(err)
+		}
+		var greet [2]byte
+		if _, err := io.ReadFull(conn, greet[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte{socks5Version, byte(connect), 0, 0x09, 0, 0}); err != nil {
+			t.Fatal(err)
+		}
+		var reply [10]byte
+		if _, err := io.ReadFull(conn, reply[:]); err != nil {
+			t.Fatal(err)
+		}
+		if reply[1] != byte(addrTypeNotSupported) {
+			t.Fatalf("reply code = %d; want addrTypeNotSupported (%d)", reply[1], addrTypeNotSupported)
+		}
+		if err := <-runErr; err == nil {
+			t.Fatal("Conn.Run returned nil on unsupported addr type; want error")
+		}
+	})
+}
+
+func TestParseUDPRequestRejectsFragmentation(t *testing.T) {
+	_, _, err := parseUDPRequest([]byte{0x00, 0x00, 0x01, 0x01, 127, 0, 0, 1, 0, 80, 'h', 'i'})
+	if err == nil {
+		t.Fatal("parseUDPRequest accepted fragmented datagram (FRAG=1); want error")
+	}
+}
+
+type fakeTimeoutErr struct{}
+
+func (fakeTimeoutErr) Error() string { return "timed out" }
+func (fakeTimeoutErr) Timeout() bool { return true }
+
+func TestIsTimeoutNestedWrap(t *testing.T) {
+	err := fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", fakeTimeoutErr{}))
+	if !isTimeout(err) {
+		t.Fatalf("isTimeout(%v) = false; want true", err)
+	}
+}

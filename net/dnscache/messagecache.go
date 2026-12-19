@@ -119,7 +119,7 @@ func (c *MessageCache) ReplyFromCache(w io.Writer, dnsQueryMessage []byte) error
 	c.mu.Lock()
 	cacheEntI, _ := c.cache.Get(cacheKey)
 	v, ok := cacheEntI.(*msgCacheValue)
-	if ok && now.After(v.Expires) {
+	if ok && !v.Expires.After(now) {
 		c.cache.Remove(cacheKey)
 		ok = false
 	}
@@ -160,6 +160,15 @@ func (c *MessageCache) AddCacheEntry(qPacket, res []byte) error {
 	if err != nil {
 		return fmt.Errorf("reading header in response: %w", err)
 	}
+	if !resh.Response {
+		return errors.New("not a DNS response")
+	}
+	if resh.Truncated {
+		return errors.New("truncated DNS response")
+	}
+	if resh.RCode != dnsmessage.RCodeSuccess {
+		return fmt.Errorf("non-success RCode %v", resh.RCode)
+	}
 	if resh.ID != qID {
 		return fmt.Errorf("response ID doesn't match query ID")
 	}
@@ -176,6 +185,9 @@ func (c *MessageCache) AddCacheEntry(qPacket, res []byte) error {
 	if resName := asciiLowerName(q.Name).String(); resName != cacheKey.Name {
 		return fmt.Errorf("response question name %q != question name %q", resName, cacheKey.Name)
 	}
+	if q.Type != cacheKey.Type || q.Class != dnsmessage.ClassINET {
+		return fmt.Errorf("response question (%v, %v) != query (%v, %v)", q.Type, q.Class, cacheKey.Type, dnsmessage.ClassINET)
+	}
 	for {
 		rh, err := p.AnswerHeader()
 		if err == dnsmessage.ErrSectionDone {
@@ -191,6 +203,9 @@ func (c *MessageCache) AddCacheEntry(qPacket, res []byte) error {
 		if rh.Class != dnsmessage.ClassINET {
 			continue
 		}
+		if rh.TTL == 0 {
+			return errors.New("zero TTL answer not cacheable")
+		}
 
 		// Set the cache entry's expiration to the soonest
 		// we've seen. (They should all be the same, though)
@@ -203,6 +218,9 @@ func (c *MessageCache) AddCacheEntry(qPacket, res []byte) error {
 			Type: rh.Type,
 			Data: res.Data, // doesn't alias; a copy from dnsmessage.unpackUnknownResource
 		})
+	}
+	if len(v.Answers) == 0 || v.Expires.IsZero() {
+		return errors.New("no cacheable answers")
 	}
 	c.addCacheValue(cacheKey, v)
 	return nil

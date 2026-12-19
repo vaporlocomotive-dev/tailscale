@@ -6,6 +6,7 @@ package taildrop
 import (
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,4 +156,73 @@ func TestDeleterInitWithoutTaildrop(t *testing.T) {
 	m.opts.fileOps = must.Get(newFileOps(t.TempDir()))
 	fd.Init(&m, func(event string) { t.Errorf("unexpected event: %v", event) })
 	fd.Shutdown()
+}
+
+type noopTimerController struct{}
+
+func (noopTimerController) Reset(time.Duration) bool { return false }
+func (noopTimerController) Stop() bool               { return false }
+
+type alreadyFiredClock struct {
+	now time.Time
+}
+
+func (c alreadyFiredClock) Now() time.Time { return c.now }
+func (c alreadyFiredClock) NewTimer(time.Duration) (tstime.TimerController, <-chan time.Time) {
+	ch := make(chan time.Time, 1)
+	ch <- c.now.Add(deleteDelay)
+	return noopTimerController{}, ch
+}
+func (alreadyFiredClock) NewTicker(time.Duration) (tstime.TickerController, <-chan time.Time) {
+	panic("unused")
+}
+func (alreadyFiredClock) AfterFunc(time.Duration, func()) tstime.TimerController {
+	panic("unused")
+}
+func (c alreadyFiredClock) Since(t time.Time) time.Duration { return c.now.Sub(t) }
+
+func TestDeleterRemoveTimerRace(t *testing.T) {
+	for i := range 32 {
+		var m manager
+		var fd fileDeleter
+		m.opts.Logf = t.Logf
+		m.opts.Clock = tstime.DefaultClock{Clock: alreadyFiredClock{now: time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)}}
+		m.opts.fileOps = must.Get(newFileOps(t.TempDir()))
+
+		removed := make(chan struct{})
+		var once sync.Once
+		fd.Init(&m, func(event string) {
+			if event == "start waitAndDelete" {
+				go func() {
+					fd.Remove("a.partial")
+					once.Do(func() { close(removed) })
+				}()
+			}
+		})
+		fd.Insert("a.partial")
+
+		select {
+		case <-removed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iter %d: deadlocked in fileDeleter.Remove vs waitAndDelete", i)
+		}
+		fd.Shutdown()
+	}
+}
+
+func TestManagerShutdownRace(t *testing.T) {
+	for range 50 {
+		mgr := managerOptions{
+			Logf:    t.Logf,
+			fileOps: must.Get(newFileOps(t.TempDir())),
+		}.New()
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			mgr.deleter.Insert("a.partial")
+		})
+		wg.Go(func() {
+			mgr.Shutdown()
+		})
+		wg.Wait()
+	}
 }

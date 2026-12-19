@@ -360,8 +360,10 @@ func (m *Manager) compileConfig(cfg Config) (rcfg resolver.Config, ocfg OSConfig
 		}
 	}
 	// LocalDomains is an unordered suffix set, but it comes out of map
-	// iteration; sort it so equal configs compare and log equal.
+	// iteration; sort and deduplicate it so equal configs compare and log equal.
+	rcfg.LocalDomains = append(rcfg.LocalDomains, cfg.LocalDomains...)
 	slices.Sort(rcfg.LocalDomains)
+	rcfg.LocalDomains = slices.Compact(rcfg.LocalDomains)
 
 	isWindows := m.goos == "windows"
 	isIOS := m.goos == "ios"
@@ -703,9 +705,16 @@ func toIPsOnly(resolvers []*dnstype.Resolver) (ret []netip.Addr) {
 // The "family" parameter should indicate what type of DNS query this is:
 // either "tcp" or "udp".
 func (m *Manager) Query(ctx context.Context, bs []byte, family string, from netip.AddrPort) ([]byte, error) {
+	out, _, err := m.QueryDetailed(ctx, bs, family, from)
+	return out, err
+}
+
+// QueryDetailed executes a DNS query like [Manager.Query] and also reports
+// whether the response was answered locally without forwarding upstream.
+func (m *Manager) QueryDetailed(ctx context.Context, bs []byte, family string, from netip.AddrPort) (out []byte, answeredLocally bool, err error) {
 	select {
 	case <-m.ctx.Done():
-		return nil, net.ErrClosed
+		return nil, false, net.ErrClosed
 	default:
 		// continue
 	}
@@ -713,12 +722,12 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 	if n := atomic.AddInt32(&m.activeQueriesAtomic, 1); n > maxActiveQueries {
 		atomic.AddInt32(&m.activeQueriesAtomic, -1)
 		metricDNSQueryErrorQueue.Add(1)
-		return nil, errFullQueue
+		return nil, false, errFullQueue
 	}
 	defer atomic.AddInt32(&m.activeQueriesAtomic, -1)
 	res, err := m.resolver.Query(ctx, bs, family, from)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -726,7 +735,7 @@ func (m *Manager) Query(ctx context.Context, bs []byte, family string, from neti
 	if m.queryResponseMapper != nil {
 		outbs = m.queryResponseMapper(res)
 	}
-	return outbs, nil
+	return outbs, res.AnsweredLocally, nil
 }
 
 const (

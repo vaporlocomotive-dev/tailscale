@@ -118,7 +118,8 @@ func (m *peerMap) forEachEndpoint(f func(ep *endpoint)) {
 
 // forEachEndpointWithDiscoKey invokes f on every endpoint in m that has the
 // provided DiscoKey until f returns false or there are no endpoints left to
-// iterate. f must call back into peerMap and mutate [nodesOfDisco].
+// iterate. f must not call back into peerMap methods that mutate [nodesOfDisco]
+// (nodesMu is read-held during iteration).
 func (m *peerMap) forEachEndpointWithDiscoKey(dk key.DiscoPublic, f func(*endpoint) (keepGoing bool)) {
 	m.nodesMu.RLock()
 	defer m.nodesMu.RUnlock()

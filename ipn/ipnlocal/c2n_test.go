@@ -6,6 +6,7 @@ package ipnlocal
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"tailscale.com/types/key"
 	"tailscale.com/types/netmap"
 	"tailscale.com/types/views"
+	"tailscale.com/version"
 
 	gcmp "github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -100,5 +102,65 @@ func TestHandleC2NDebugNetmap(t *testing.T) {
 				t.Errorf("netmap mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestHandleC2NSetNetfilterKindNonLinuxReturnsEarly(t *testing.T) {
+	if version.OS() == "linux" {
+		t.Skip("non-linux test")
+	}
+	b := newTestLocalBackend(t)
+	if got := b.Prefs().NetfilterKind(); got == "nftables" {
+		t.Fatalf("unexpected initial NetfilterKind = %q", got)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/netfilter-kind?kind=nftables", nil)
+	handleC2NSetNetfilterKind(b, rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status = %d; want %d", rec.Code, http.StatusNotImplemented)
+	}
+	if got := b.Prefs().NetfilterKind(); got == "nftables" {
+		t.Fatalf("NetfilterKind was modified to %q on non-linux", got)
+	}
+}
+
+func TestHandleC2NDebugNetmapNilNetmapWithOmitFields(t *testing.T) {
+	b := newTestLocalBackend(t)
+	b.currentNode().SetNetMap(nil)
+
+	body, err := json.Marshal(&tailcfg.C2NDebugNetmapRequest{OmitFields: []string{"Peers"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/debug/netmap", bytes.NewReader(body))
+	handleC2NDebugNetMap(b, rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d; want %d; body=%s", rec.Code, http.StatusOK, rec.Body.Bytes())
+	}
+	var resp tailcfg.C2NDebugNetmapResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("bad JSON: %v", err)
+	}
+	if string(resp.Current) != "null" {
+		t.Fatalf("resp.Current = %s; want null", resp.Current)
+	}
+}
+
+func TestRegisterC2NDynamicMethodNotAllowed(t *testing.T) {
+	const pattern = "POST /test-dynamic-c2n-405"
+	const p = "/test-dynamic-c2n-405"
+	k := req(pattern)
+	t.Cleanup(func() {
+		delete(c2nHandlers, k)
+		delete(c2nHandlerPaths, p)
+	})
+	RegisterC2N(pattern, func(*LocalBackend, http.ResponseWriter, *http.Request) {})
+
+	b := newTestLocalBackend(t)
+	rec := httptest.NewRecorder()
+	b.handleC2N(rec, httptest.NewRequest("GET", p, nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d; want %d; body=%s", rec.Code, http.StatusMethodNotAllowed, rec.Body.Bytes())
 	}
 }

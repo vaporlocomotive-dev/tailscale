@@ -112,6 +112,13 @@ func (v ConfigView) Routes() views.MapFn[dnsname.FQDN, []*dnstype.Resolver, view
 	})
 }
 
+// LocalDomains lists suffixes answered authoritatively by quad-100
+// (returning NXDOMAIN for unknown names) without programming OS routes.
+// This is used when MagicDNS is enabled on the tailnet but AcceptDNS is
+// false, so direct queries to 100.100.100.100 return NXDOMAIN instead of
+// SERVFAIL for nonexistent MagicDNS and reverse-lookup names.
+func (v ConfigView) LocalDomains() views.Slice[dnsname.FQDN] { return views.SliceOf(v.ж.LocalDomains) }
+
 // SearchDomains are DNS suffixes to try when expanding
 // single-label queries.
 func (v ConfigView) SearchDomains() views.Slice[dnsname.FQDN] {
@@ -156,6 +163,7 @@ var _ConfigViewNeedsRegeneration = Config(struct {
 	AcceptDNS             bool
 	DefaultResolvers      []*dnstype.Resolver
 	Routes                map[dnsname.FQDN][]*dnstype.Resolver
+	LocalDomains          []dnsname.FQDN
 	SearchDomains         []dnsname.FQDN
 	Hosts                 map[dnsname.FQDN][]netip.Addr
 	SubdomainHosts        set.Set[dnsname.FQDN]

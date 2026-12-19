@@ -194,7 +194,10 @@ func (c *Conn) Run() error {
 	pwdMatch := subtle.ConstantTimeCompare([]byte(pwd), []byte(c.srv.Password))
 	if err != nil || userMatch != 1 || pwdMatch != 1 {
 		c.clientConn.Write([]byte{1, 1}) // auth error
-		return err
+		if err != nil {
+			return err
+		}
+		return errors.New("authentication failed")
 	}
 	c.clientConn.Write([]byte{1, 0}) // auth success
 
@@ -204,7 +207,11 @@ func (c *Conn) Run() error {
 func (c *Conn) handleRequest() error {
 	req, err := parseClientRequest(c.clientConn)
 	if err != nil {
-		res := errorResponse(generalFailure)
+		code := generalFailure
+		if errors.Is(err, errUnsupportedAddrType) {
+			code = addrTypeNotSupported
+		}
+		res := errorResponse(code)
 		buf, _ := res.marshal()
 		c.clientConn.Write(buf)
 		return err
@@ -256,10 +263,14 @@ func (c *Conn) handleTCP() error {
 	}
 	buf, err := res.marshal()
 	if err != nil {
-		res = errorResponse(generalFailure)
-		buf, _ = res.marshal()
+		errRes := errorResponse(generalFailure)
+		errBuf, _ := errRes.marshal()
+		c.clientConn.Write(errBuf)
+		return err
 	}
-	c.clientConn.Write(buf)
+	if _, err := c.clientConn.Write(buf); err != nil {
+		return err
+	}
 
 	// [pipetcp.Pipe] requires that the destination in both of these calls
 	// supports closing the write half of its connection. As of 2026-09-16,
@@ -310,10 +321,14 @@ func (c *Conn) handleUDP() error {
 	}
 	buf, err := res.marshal()
 	if err != nil {
-		res = errorResponse(generalFailure)
-		buf, _ = res.marshal()
+		errRes := errorResponse(generalFailure)
+		errBuf, _ := errRes.marshal()
+		c.clientConn.Write(errBuf)
+		return err
 	}
-	c.clientConn.Write(buf)
+	if _, err := c.clientConn.Write(buf); err != nil {
+		return err
+	}
 
 	return c.transferUDP(c.clientConn, clientUDPConn)
 }
@@ -465,8 +480,8 @@ func (c *Conn) handleUDPResponse(
 }
 
 func isTimeout(err error) bool {
-	terr, ok := errors.Unwrap(err).(interface{ Timeout() bool })
-	return ok && terr.Timeout()
+	var terr interface{ Timeout() bool }
+	return errors.As(err, &terr) && terr.Timeout()
 }
 
 func splitHostPort(hostport string) (host string, port uint16, err error) {
@@ -556,6 +571,9 @@ func parseClientRequest(r io.Reader) (*request, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not read packet header")
 	}
+	if hdr[0] != socks5Version {
+		return nil, fmt.Errorf("incompatible SOCKS version")
+	}
 	cmd := hdr[1]
 
 	destination, err := parseSocksAddr(r)
@@ -571,7 +589,10 @@ type socksAddr struct {
 	port     uint16
 }
 
-var zeroSocksAddr = socksAddr{addrType: ipv4, addr: "0.0.0.0", port: 0}
+var (
+	zeroSocksAddr          = socksAddr{addrType: ipv4, addr: "0.0.0.0", port: 0}
+	errUnsupportedAddrType = errors.New("unsupported address type")
+)
 
 func parseSocksAddr(r io.Reader) (addr socksAddr, err error) {
 	var addrTypeData [1]byte
@@ -611,7 +632,7 @@ func parseSocksAddr(r io.Reader) (addr socksAddr, err error) {
 		}
 		destination = net.IP(ip[:]).String()
 	default:
-		return socksAddr{}, fmt.Errorf("unsupported address type")
+		return socksAddr{}, errUnsupportedAddrType
 	}
 	var portBytes [2]byte
 	_, err = io.ReadFull(r, portBytes[:])
@@ -714,6 +735,9 @@ func parseUDPRequest(data []byte) (*udpRequest, []byte, error) {
 	}
 
 	frag := data[2]
+	if frag != 0 {
+		return nil, nil, fmt.Errorf("unsupported udp fragmentation %d", frag)
+	}
 
 	reader := bytes.NewReader(data[3:])
 	addr, err := parseSocksAddr(reader)

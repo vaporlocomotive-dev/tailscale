@@ -6,8 +6,11 @@ package udprelay
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -19,10 +22,12 @@ import (
 	"golang.org/x/crypto/blake2s"
 	"tailscale.com/disco"
 	"tailscale.com/net/packet"
+	"tailscale.com/tstest"
 	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 	"tailscale.com/util/mak"
+	"tailscale.com/util/set"
 	"tailscale.com/util/usermetric"
 )
 
@@ -649,5 +654,121 @@ func TestAllocateEndpointBindLifetime(t *testing.T) {
 				t.Fatalf("sessions = %d, want 1", got)
 			}
 		})
+	}
+}
+
+func TestNewServerBindErrorCleanup(t *testing.T) {
+	tstest.ResourceCheck(t)
+	deregisterMetrics()
+
+	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	port := uint16(pc.LocalAddr().(*net.UDPAddr).Port)
+
+	if s, err := NewServer(t.Logf, port, true, new(usermetric.Registry), nil); err == nil {
+		s.Close()
+		t.Fatalf("NewServer on occupied port %d succeeded, want error", port)
+	}
+}
+
+func TestServerCloseCleanup(t *testing.T) {
+	t.Run("resets_usermetric_endpoints_gauge", func(t *testing.T) {
+		deregisterMetrics()
+		s, err := NewServer(t.Logf, 0, true, new(usermetric.Registry), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.SetStaticAddrPorts(views.SliceOf([]netip.AddrPort{netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), s.uc4Port)}))
+		if _, err := s.AllocateEndpoint(key.NewDisco().Public(), key.NewDisco().Public()); err != nil {
+			s.Close()
+			t.Fatal(err)
+		}
+		if got := s.metrics.endpoints[endpointConnecting].Value(); got != 1 {
+			s.Close()
+			t.Fatalf("connecting gauge before Close = %d, want 1", got)
+		}
+		s.Close()
+		if got := s.metrics.endpoints[endpointConnecting].Value(); got != 0 {
+			t.Fatalf("connecting gauge after Close = %d, want 0", got)
+		}
+	})
+
+	t.Run("closes_netmon_fd", func(t *testing.T) {
+		fdDir := "/dev/fd"
+		if runtime.GOOS == "linux" {
+			fdDir = "/proc/self/fd"
+		}
+		countFDs := func() int {
+			entries, err := os.ReadDir(fdDir)
+			if err != nil {
+				t.Skipf("cannot read %s: %v", fdDir, err)
+			}
+			return len(entries)
+		}
+		// Warm up once before measuring.
+		deregisterMetrics()
+		warm, err := NewServer(t.Logf, 0, true, new(usermetric.Registry), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		warm.Close()
+
+		before := countFDs()
+		const iters = 16
+		for range iters {
+			deregisterMetrics()
+			s, err := NewServer(t.Logf, 0, true, new(usermetric.Registry), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+		}
+		after := countFDs()
+		if leaked := after - before; leaked > 4 {
+			t.Fatalf("FD count grew by %d over %d NewServer+Close cycles (before=%d after=%d)", leaked, iters, before, after)
+		}
+	})
+}
+
+func TestAddrDiscoveryPreservesDynamicAddrPortsOnError(t *testing.T) {
+	s := &Server{
+		logf:                  t.Logf,
+		disco:                 key.NewDisco(),
+		bindLifetime:          defaultBindLifetime,
+		steadyStateLifetime:   defaultSteadyStateLifetime,
+		serverEndpointByDisco: make(map[key.SortedPairOfDiscoPublic]*serverEndpoint),
+		nextVNI:               minVNI,
+		dynamicAddrPorts:      []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:41641")},
+	}
+	s.discoPublic = s.disco.Public()
+	s.metrics = registerMetrics(new(usermetric.Registry))
+	t.Cleanup(func() { s.metrics.deregister() })
+
+	s.updateDynamicAddrPorts(func() ([]netip.AddrPort, error) {
+		return nil, errors.New("stun timeout")
+	})
+
+	if len(s.dynamicAddrPorts) != 1 || s.dynamicAddrPorts[0] != netip.MustParseAddrPort("192.0.2.1:41641") {
+		t.Fatalf("dynamicAddrPorts = %v, want preserved [192.0.2.1:41641]", s.dynamicAddrPorts)
+	}
+	if _, err := s.AllocateEndpoint(key.NewDisco().Public(), key.NewDisco().Public()); err != nil {
+		t.Fatalf("AllocateEndpoint after discovery error = %v, want nil", err)
+	}
+}
+
+func TestAddCandidateIPsSkipsUnboundIPv6(t *testing.T) {
+	s := &Server{uc4Port: 12345, uc6Port: 0}
+	var dst set.Set[netip.AddrPort]
+	dst.Make()
+	v4 := netip.MustParseAddr("192.0.2.10")
+	v6 := netip.MustParseAddr("2001:db8::10")
+	s.addCandidateIPs(&dst, []netip.Addr{v4, v6, {}})
+
+	got := dst.Slice()
+	if len(got) != 1 || got[0] != netip.AddrPortFrom(v4, 12345) {
+		t.Fatalf("addCandidateIPs = %v, want [%v]", got, netip.AddrPortFrom(v4, 12345))
 	}
 }

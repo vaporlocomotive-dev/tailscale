@@ -42,6 +42,12 @@ type Config struct {
 	// A Routes entry with no resolvers means the route should be
 	// authoritatively answered using the contents of Hosts.
 	Routes map[dnsname.FQDN][]*dnstype.Resolver
+	// LocalDomains lists suffixes answered authoritatively by quad-100
+	// (returning NXDOMAIN for unknown names) without programming OS routes.
+	// This is used when MagicDNS is enabled on the tailnet but AcceptDNS is
+	// false, so direct queries to 100.100.100.100 return NXDOMAIN instead of
+	// SERVFAIL for nonexistent MagicDNS and reverse-lookup names.
+	LocalDomains []dnsname.FQDN
 	// SearchDomains are DNS suffixes to try when expanding
 	// single-label queries.
 	SearchDomains []dnsname.FQDN

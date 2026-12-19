@@ -81,6 +81,7 @@ func RegisterC2N(pattern string, h func(*LocalBackend, http.ResponseWriter, *htt
 		panic(fmt.Sprintf("c2n: duplicate handler for %q", pattern))
 	}
 	c2nHandlers[k] = h
+	c2nHandlerPaths.Add(k.path)
 }
 
 // RegisterC2NPrefix registers h as the c2n handler for all paths starting
@@ -123,12 +124,6 @@ func req(s string) methodAndPath {
 // c2nHandlerPaths is all the set of paths from c2nHandlers, without their HTTP methods.
 // It's used to detect requests with a non-matching method.
 var c2nHandlerPaths = set.Set[string]{}
-
-func init() {
-	for k := range c2nHandlers {
-		c2nHandlerPaths.Add(k.path)
-	}
-}
 
 func (b *LocalBackend) handleC2N(w http.ResponseWriter, r *http.Request) {
 	// First try to match by both method and path,
@@ -198,9 +193,12 @@ func handleC2NDebugNetMap(b *LocalBackend, w http.ResponseWriter, r *http.Reques
 	// redactAndMarshal redacts private keys from the given netmap, clears fields
 	// that should be omitted, and marshals it to JSON.
 	redactAndMarshal := func(nm *netmap.NetworkMap, omitFields []string) (json.RawMessage, error) {
+		if nm == nil {
+			return json.Marshal(nm)
+		}
 		for _, f := range omitFields {
 			field := reflect.ValueOf(nm).Elem().FieldByName(f)
-			if !field.IsValid() {
+			if !field.IsValid() || !field.CanSet() {
 				b.logf("c2n: /debug/netmap: unknown field %q in omitFields", f)
 				continue
 			}
@@ -333,6 +331,7 @@ func handleC2NSetNetfilterKind(b *LocalBackend, w http.ResponseWriter, r *http.R
 
 	if version.OS() != "linux" {
 		http.Error(w, "netfilter kind only settable on linux", http.StatusNotImplemented)
+		return
 	}
 
 	kind := r.FormValue("kind")

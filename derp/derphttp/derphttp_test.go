@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -788,4 +789,100 @@ func TestRegionClientURLDialer(t *testing.T) {
 	if want := []string{"tcp4 127.0.0.1:1234"}; !slices.Equal(dials, want) {
 		t.Errorf("dials = %q; want %q", dials, want)
 	}
+}
+
+type writeBlockConn struct {
+	net.Conn
+	block   atomic.Bool
+	entered chan struct{}
+	once    sync.Once
+	closed  chan struct{}
+	closeMu sync.Once
+}
+
+func (c *writeBlockConn) Write(p []byte) (int, error) {
+	if c.block.Load() {
+		c.once.Do(func() { close(c.entered) })
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *writeBlockConn) Close() error {
+	c.closeMu.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func TestPingRespectsContextWhenSendBlocks(t *testing.T) {
+	serverURL, s, ln := newTestServer(t, key.NewNode())
+	defer s.Close()
+
+	c, err := derphttp.NewClient(key.NewNode(), serverURL, t.Logf, netmon.NewStatic())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wcCh := make(chan *writeBlockConn, 1)
+	c.SetURLDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		nc, err := ln.Dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		wc := &writeBlockConn{
+			Conn:    nc,
+			entered: make(chan struct{}),
+			closed:  make(chan struct{}),
+		}
+		wcCh <- wc
+		return wc, nil
+	})
+	if err := c.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			if _, err := c.Recv(); err != nil {
+				return
+			}
+		}
+	}()
+
+	wc := <-wcCh
+	wc.block.Store(true)
+
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		_ = c.Send(key.NewNode().Public(), []byte("blocked"))
+	}()
+	select {
+	case <-wc.entered:
+	case <-time.After(2 * time.Second):
+		c.Close()
+		t.Fatal("timed out waiting for Send to enter blocked Write")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err = c.Ping(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Ping(ctx) err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > time.Second {
+		t.Errorf("Ping(ctx) took %v, want prompt return on deadline", elapsed)
+	}
+
+	c.Close()
+	select {
+	case <-sendDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blocked Send to exit after Close")
+	}
+	wg.Wait()
 }

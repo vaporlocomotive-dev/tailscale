@@ -43,6 +43,7 @@ import (
 	"tailscale.com/types/logger"
 	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
+	"tailscale.com/util/clientmetric"
 	"tailscale.com/util/cloudenv"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/mak"
@@ -220,9 +221,33 @@ func clampEDNSSize(packet []byte, maxSize uint16) {
 // getEDNSBufferSize extracts the EDNS buffer size from a DNS request packet.
 // Returns (bufferSize, true) if a valid EDNS OPT record is found,
 // or (0, false) if no EDNS OPT record is found or if there's an error.
+//
+// Unlike [findOPTRecord], it also finds OPT records that carry options
+// (such as the DNS COOKIE that dig and BIND send by default) or that are not
+// the last record in the message.
 func getEDNSBufferSize(packet []byte) (uint16, bool) {
-	requestedSize, opt := findOPTRecord(packet)
-	return requestedSize, opt != nil
+	if requestedSize, opt := findOPTRecord(packet); opt != nil {
+		return requestedSize, true // fast path for the common case
+	}
+	var p dns.Parser
+	if _, err := p.Start(packet); err != nil {
+		return 0, false
+	}
+	if p.SkipAllQuestions() != nil || p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+		return 0, false
+	}
+	for {
+		h, err := p.AdditionalHeader()
+		if err != nil {
+			return 0, false
+		}
+		if h.Type == dns.TypeOPT {
+			return uint16(h.Class), true
+		}
+		if p.SkipAdditional() != nil {
+			return 0, false
+		}
+	}
 }
 
 // checkResponseSizeAndSetTC makes sure a response to a UDP query fits into the
@@ -248,6 +273,10 @@ func checkResponseSizeAndSetTC(response []byte, request []byte, family string, l
 
 	if len(response) < headerBytes {
 		return response
+	}
+
+	if len(response) <= defaultUDPSize {
+		return response // fits any requestor; skip parsing the request
 	}
 
 	ednsSize, hasEDNS := getEDNSBufferSize(request)
@@ -592,7 +621,12 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 	routes := make([]route, 0, len(routesBySuffix))
 
 	cloudHostFallback := cloudResolvers()
+	hasInternal := false
 	for suffix, rs := range routesBySuffix {
+		suffix = dnsname.FQDN(strings.ToLower(string(suffix)))
+		if suffix == "internal." {
+			hasInternal = true
+		}
 		if suffix == "." && len(rs) == 0 && len(cloudHostFallback) > 0 {
 			routes = append(routes, route{
 				Suffix:    suffix,
@@ -608,7 +642,7 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 	}
 
 	if cloudenv.Get().HasInternalTLD() && len(cloudHostFallback) > 0 {
-		if _, ok := routesBySuffix["internal."]; !ok {
+		if !hasInternal {
 			routes = append(routes, route{
 				Suffix:    "internal.",
 				Resolvers: cloudHostFallback,
@@ -1077,7 +1111,6 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 		n = maxResponseBytes
 	}
 	out = out[:n]
-	tcFlagAlreadySet := truncatedFlagSet(out)
 
 	rcode := getRCode(out)
 
@@ -1094,15 +1127,15 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 		return nil, rcodeResponseError{dns.RCodeRefused, out}
 	}
 
-	// Set the truncated bit if buffer was truncated during read and the flag isn't already set
-	if truncated && !tcFlagAlreadySet {
-		setTCFlag(out)
-
-		// TODO(#2067): Remove any incomplete records? RFC 1035 section 6.2
-		// states that truncation should head drop so that the authority
-		// section can be preserved if possible. However, the UDP read with
-		// a too-small buffer has already dropped the end, so that's the
-		// best we can do.
+	if truncated {
+		// The read cut the message off, likely in the middle of a
+		// record, so its section counts promise records that are
+		// missing. Replace it with a well-formed minimal truncated
+		// response (TC set) rather than relying on the size check
+		// below, which passes the cut message through unchanged if
+		// it happens to fit the requestor's buffer.
+		_, hasEDNS := getEDNSBufferSize(fq.packet)
+		out = truncateResponse(out, hasEDNS, maxResponseBytes)
 	}
 
 	out = checkResponseSizeAndSetTC(out, fq.packet, fq.family, f.logf)
@@ -1242,10 +1275,14 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	fq.closeOnCtxDone.Add(conn)
 	defer fq.closeOnCtxDone.Remove(conn)
 
-	ctxOrErr := func(err2 error) ([]byte, error) {
+	ctxOrErr := func(metric *clientmetric.Metric, err2 error) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				metric.Add(1)
+			}
 			return nil, err
 		}
+		metric.Add(1)
 		return nil, err2
 	}
 
@@ -1254,8 +1291,7 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	binary.BigEndian.PutUint16(query, uint16(len(fq.packet)))
 	copy(query[2:], fq.packet)
 	if _, err := conn.Write(query); err != nil {
-		metricDNSFwdTCPErrorWrite.Add(1)
-		return ctxOrErr(err)
+		return ctxOrErr(metricDNSFwdTCPErrorWrite, err)
 	}
 
 	metricDNSFwdTCPWrote.Add(1)
@@ -1263,16 +1299,14 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	// Read the header length back from the server
 	var length uint16
 	if err := binary.Read(conn, binary.BigEndian, &length); err != nil {
-		metricDNSFwdTCPErrorRead.Add(1)
-		return ctxOrErr(err)
+		return ctxOrErr(metricDNSFwdTCPErrorRead, err)
 	}
 
 	// Now read the response
 	out := make([]byte, length)
 	n, err := io.ReadFull(conn, out)
 	if err != nil {
-		metricDNSFwdTCPErrorRead.Add(1)
-		return ctxOrErr(err)
+		return ctxOrErr(metricDNSFwdTCPErrorRead, err)
 	}
 
 	if n < int(length) {
@@ -1351,6 +1385,7 @@ func applySchemes(logf logger.Logf, rrs []resolverAndDelay, schemes views.Map[st
 
 // resolvers returns the resolvers to use for domain.
 func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
+	domain = dnsname.FQDN(strings.ToLower(string(domain)))
 	f.mu.Lock()
 	routes := f.routes
 	cloudHostFallback := f.cloudHostFallback
@@ -1376,6 +1411,7 @@ func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
 // DNS route matches name. Ambient cloud-host fallback resolvers are
 // excluded.
 func (f *forwarder) HasConfiguredRouteFor(name dnsname.FQDN) bool {
+	name = dnsname.FQDN(strings.ToLower(string(name)))
 	f.mu.Lock()
 	routes := f.routes
 	f.mu.Unlock()
@@ -1394,6 +1430,7 @@ func (f *forwarder) HasConfiguredRouteFor(name dnsname.FQDN) bool {
 // ambient cloud suffix routes such as GCP's "internal.") or a non-ambient
 // global (".") route.
 func (f *forwarder) hasRouteFor(name dnsname.FQDN) bool {
+	name = dnsname.FQDN(strings.ToLower(string(name)))
 	f.mu.Lock()
 	routes := f.routes
 	f.mu.Unlock()
@@ -1901,4 +1938,8 @@ type Response struct {
 	// DoHMeta is non-nil if the response came
 	// from a DoH server, and nil otherwise.
 	DoHMeta *DoHMetadata
+	// AnsweredLocally is true if the response was answered locally by
+	// MagicDNS, ExtraRecords, or LocalDomains rather than forwarded to an
+	// upstream resolver.
+	AnsweredLocally bool
 }

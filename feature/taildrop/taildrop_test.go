@@ -26,6 +26,9 @@ func TestNextFilename(t *testing.T) {
 		{"archive.7z", "archive (1).7z", "archive (2).7z"},
 		{"foo/bar/fizz", "foo/bar/fizz (1)", "foo/bar/fizz (2)"},
 		{"新完全マスター　N2　文法.pdf", "新完全マスター　N2　文法 (1).pdf", "新完全マスター　N2　文法 (2).pdf"},
+		{"a (1) (", "a (1) ( (1)", "a (1) ( (2)"},
+		{"a (1) (.txt", "a (1) ( (1).txt", "a (1) ( (2).txt"},
+		{"a (1) (2x.txt", "a (1) (2x (1).txt", "a (1) (2x (2).txt"},
 	}
 
 	for _, tt := range tests {

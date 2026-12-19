@@ -3408,7 +3408,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 	if ok && ep.publicKey != n.Key() {
 		// The node rotated public keys. Delete the old endpoint and create
 		// it anew.
-		c.peerMap.deleteEndpoint(ep)
+		c.deleteEndpointAndForgetDiscoLocked(ep)
 		ok = false
 	}
 	if ok {
@@ -3424,7 +3424,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 			//    non-Tailscale node (should not enter here due to the
 			//    IsWireGuardOnly check).
 			// 3. The peer or server is misbehaving.
-			c.peerMap.deleteEndpoint(ep)
+			c.deleteEndpointAndForgetDiscoLocked(ep)
 			return
 		}
 		var oldDiscoKey key.DiscoPublic
@@ -3436,6 +3436,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		ep.updateFromNode(n, flags.heartbeatDisabled, flags.probeUDPLifetimeOn)
 		// Maybe update the control learned discokey mappings in peerMap.
 		c.peerMap.upsertEndpoint(ep, oldDiscoKey, false)
+		c.forgetDiscoInfoIfUnusedLocked(oldDiscoKey)
 		return
 	}
 
@@ -3598,17 +3599,35 @@ func (c *Conn) removePeerLocked(nid tailcfg.NodeID) (prev tailcfg.NodeView, ok b
 	delete(c.derpRoute, prev.Key())
 	delete(c.peerLastDerp, prev.Key())
 	if ep, ok := c.peerMap.endpointForNodeID(nid); ok {
-		c.peerMap.deleteEndpoint(ep)
+		c.deleteEndpointAndForgetDiscoLocked(ep)
 	}
-
-	// If the peer we just removed held the only reference to its disco
-	// key, drop the now-orphaned c.discoInfo entry. No need to scan the
-	// whole map — only this peer's disco key can have become unreferenced
-	// by this single removal.
-	if dk := prev.DiscoKey(); !dk.IsZero() && !c.peerMap.knownPeerDiscoKey(dk) {
-		delete(c.discoInfo, dk)
-	}
+	// If the peer held the only reference to prev.DiscoKey(), ensure its
+	// c.discoInfo entry is dropped too (covering the rare case where ep was absent).
+	c.forgetDiscoInfoIfUnusedLocked(prev.DiscoKey())
 	return prev, true
+}
+
+// deleteEndpointAndForgetDiscoLocked removes ep from peerMap and drops any
+// c.discoInfo entries (for both control- and TSMP-learned disco keys) that
+// are no longer referenced by any remaining peer.
+//
+// c.mu must be held.
+func (c *Conn) deleteEndpointAndForgetDiscoLocked(ep *endpoint) {
+	oldDisco := ep.disco.Load()
+	c.peerMap.deleteEndpoint(ep)
+	c.forgetDiscoInfoIfUnusedLocked(oldDisco.keyFromControl(), oldDisco.keyFromTSMP())
+}
+
+// forgetDiscoInfoIfUnusedLocked deletes any c.discoInfo entry for dks that is
+// no longer referenced by any peer in peerMap.
+//
+// c.mu must be held.
+func (c *Conn) forgetDiscoInfoIfUnusedLocked(dks ...key.DiscoPublic) {
+	for _, dk := range dks {
+		if !dk.IsZero() && !c.peerMap.knownPeerDiscoKey(dk) {
+			delete(c.discoInfo, dk)
+		}
+	}
 }
 
 // relayCandidateLocked reports whether peer p is eligible to be a relay
@@ -4924,9 +4943,7 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 		ep.mu.Unlock()
 	}
 	c.peerMap.upsertEndpoint(ep, oldDiscoKey, true)
-	if !oldDiscoKey.IsZero() && !c.peerMap.knownPeerDiscoKey(oldDiscoKey) {
-		delete(c.discoInfo, oldDiscoKey)
-	}
+	c.forgetDiscoInfoIfUnusedLocked(oldDiscoKey)
 	c.logf("magicsock: updated disco key for peer %v to %v", nodeKey.ShortString(), discoKey.ShortString())
 	metricTSMPDiscoKeyAdvertisementApplied.Add(1)
 }

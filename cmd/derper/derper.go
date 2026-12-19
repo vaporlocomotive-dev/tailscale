@@ -76,7 +76,7 @@ var (
 
 	meshPSKFile     = flag.String("mesh-psk-file", defaultMeshPSKFile(), "if non-empty, path to file containing the mesh pre-shared key file. It must be 64 lowercase hexadecimal characters; whitespace is trimmed.")
 	meshWith        = flag.String("mesh-with", "", "optional comma-separated list of hostnames to mesh with; the server's own hostname can be in the list. If an entry contains a slash, the second part names a hostname to be used when dialing the target.")
-	meshWithFile    = flag.String("mesh-with-file", "", "if non-empty, path to file containing hostnames to mesh with (comma- or newline-separated, same format as --mesh-with; '#' comments are ignored). Reloaded on SIGHUP; writers should update the file atomically (write-then-rename) to avoid reloading a truncated file. Mutually exclusive with --mesh-with.")
+	meshWithFile    = flag.String("mesh-with-file", "", "if non-empty, path to file containing hostnames to mesh with (comma- or newline-separated, similar format to --mesh-with; '#' comments are ignored and the same host cannot be listed with conflicting dial hosts). Reloaded on SIGHUP; writers should update the file atomically (write-then-rename) to avoid reloading a truncated file. Mutually exclusive with --mesh-with.")
 	secretsURL      = flag.String("secrets-url", "", "SETEC server URL for secrets retrieval of mesh key")
 	secretPrefix    = flag.String("secrets-path-prefix", "prod/derp", "setec path prefix for \""+setecMeshKeyName+"\" secret for DERP mesh key")
 	secretsCacheDir = flag.String("secrets-cache-dir", defaultSetecCacheDir(), "directory to cache setec secrets in (required if --secrets-url is set)")

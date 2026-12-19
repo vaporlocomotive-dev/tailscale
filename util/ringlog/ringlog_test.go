@@ -68,3 +68,16 @@ func TestNil(t *testing.T) {
 	}
 	rb.Clear()
 }
+
+// TestZeroMax verifies that a RingLog with no capacity drops all entries
+// instead of panicking.
+func TestZeroMax(t *testing.T) {
+	rb := New[int](0)
+	rb.Add(1)
+	if got := rb.Len(); got != 0 {
+		t.Errorf("Len() = %d, want 0", got)
+	}
+	if got := rb.GetAll(); len(got) != 0 {
+		t.Errorf("GetAll() = %v, want empty", got)
+	}
+}

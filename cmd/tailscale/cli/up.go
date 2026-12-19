@@ -1316,9 +1316,13 @@ func exitNodeIP(p *ipn.Prefs, st *ipnstate.Status) (ip netip.Addr) {
 	return
 }
 
+func shouldWarnOnAdvertiseRoutes(prefs *ipn.Prefs) bool {
+	return buildfeatures.HasAdvertiseRoutes && len(prefs.AdvertiseRoutes) > 0 ||
+		buildfeatures.HasAppConnectors && prefs.AppConnector.Advertise
+}
+
 func warnOnAdvertiseRoutes(ctx context.Context, prefs *ipn.Prefs) {
-	if buildfeatures.HasAdvertiseRoutes && len(prefs.AdvertiseRoutes) > 0 ||
-		buildfeatures.HasAppConnectors && prefs.AppConnector.Advertise {
+	if shouldWarnOnAdvertiseRoutes(prefs) {
 		// TODO(jwhited): compress CheckIPForwarding and CheckUDPGROForwarding
 		//  into a single HTTP req.
 		if err := localClient.CheckIPForwarding(ctx); err != nil {

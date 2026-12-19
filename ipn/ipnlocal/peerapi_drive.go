@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"tailscale.com/drive"
 	"tailscale.com/tailcfg/peercap"
@@ -20,7 +21,8 @@ const (
 )
 
 func init() {
-	peerAPIHandlerPrefixes[taildrivePrefix] = handleServeDrive
+	RegisterPeerAPIHandler(taildrivePrefix, handleServeDrive)
+	RegisterPeerAPIHandler(taildrivePrefix+"/", handleServeDrive)
 }
 
 func handleServeDrive(hi PeerAPIHandler, w http.ResponseWriter, r *http.Request) {
@@ -103,7 +105,12 @@ func parseDriveFileExtensionForLog(path string) string {
 			return "removed"
 		}
 		// Remove white space from user defined inputs.
-		fileExt = strings.ReplaceAll(fe, " ", "")
+		fileExt = strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) {
+				return -1
+			}
+			return r
+		}, fe)
 	}
 
 	return fileExt

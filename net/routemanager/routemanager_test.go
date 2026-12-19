@@ -608,7 +608,10 @@ func BenchmarkUpsertOnePeer(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for i := 0; b.Loop(); i++ {
-		p.SelfAddrs[0] = netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 100, byte(i >> 8), byte(i)}), 32)
+		// Use a fresh slice each iteration: the manager retains the
+		// staged peer's slices, so mutating them in place would also
+		// rewrite the stored peer and make every upsert a no-op.
+		p.SelfAddrs = []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 100, byte(i >> 8), byte(i)}), 32)}
 		m := rm.Begin()
 		m.upsertPeer(p)
 		m.Commit()
@@ -1039,4 +1042,89 @@ func TestExitNodeBlackhole(t *testing.T) {
 	// Deselecting the exit node removes the default routes.
 	commit(rm, func(m *Mutation) { m.SetPrefs(Prefs{}) })
 	wantOSRoutes(t, rm)
+}
+
+// TestResultAllowedIPsKeyMovesBetweenPeers checks that when a node key
+// moves from one NodeID to another within a single commit, the key
+// maps to its new owner's prefixes rather than to nil (deletion),
+// regardless of map iteration order.
+func TestResultAllowedIPsKeyMovesBetweenPeers(t *testing.T) {
+	for range 50 {
+		rm := New(t.Logf)
+		commit(rm, func(m *Mutation) { m.upsertPeer(peer1()) })
+		res := commit(rm, func(m *Mutation) {
+			m.RemovePeer(1)
+			m.upsertPeer(peerView{ID: 2, Key: k1, SelfAddrs: []netip.Prefix{pfx("100.64.0.2/32")}})
+		})
+		wantChangedAllowedIPs(t, res, map[key.NodePublic][]string{
+			k1: {"100.64.0.2/32"},
+		})
+
+		// Two peers swapping keys: neither key may be reported deleted.
+		rm = New(t.Logf)
+		commit(rm, func(m *Mutation) {
+			m.upsertPeer(peer1())
+			m.upsertPeer(peer2())
+		})
+		p1, p2 := peer1(), peer2()
+		p1.Key, p2.Key = k2, k1
+		res = commit(rm, func(m *Mutation) {
+			m.upsertPeer(p1)
+			m.upsertPeer(p2)
+		})
+		wantChangedAllowedIPs(t, res, map[key.NodePublic][]string{
+			k1: {"100.64.0.2/32", "fd7a:115c:a1e0::2/128"},
+			k2: {"100.64.0.1/32", "fd7a:115c:a1e0::1/128"},
+		})
+		if t.Failed() {
+			return
+		}
+	}
+}
+
+// TestExtraAllowedIPsOverlapsRoute checks that an extra allowed IP
+// stays eligible even when the same peer also advertises the identical
+// prefix as a (not accepted) route, and that it still stays out of the
+// OS route set.
+func TestExtraAllowedIPsOverlapsRoute(t *testing.T) {
+	for _, extra := range []string{"192.0.2.7/32", "10.0.0.0/24"} {
+		t.Run(extra, func(t *testing.T) {
+			rm := New(t.Logf)
+			p := peer1()
+			p.Routes = []netip.Prefix{pfx(extra)}
+			commit(rm, func(m *Mutation) {
+				m.upsertPeer(p)
+				m.SetExtraAllowedIPs(map[tailcfg.NodeID][]netip.Prefix{1: {pfx(extra)}})
+			})
+			wantOutbound(t, rm, pfx(extra).Addr().String(), k1, true)
+			got, _ := rm.PeerAllowedIPs(1)
+			if !slices.Contains(got, pfx(extra)) {
+				t.Errorf("PeerAllowedIPs = %v; want it to contain %v", got, extra)
+			}
+			wantOSRoutes(t, rm, "100.64.0.1/32", "fd7a:115c:a1e0::/48")
+		})
+	}
+}
+
+// TestIPv4MappedPrefixes checks that 4-in-6 prefixes are converted to
+// the equivalent IPv4 prefix instead of being dropped as invalid.
+func TestIPv4MappedPrefixes(t *testing.T) {
+	rm := New(t.Logf)
+	p := peer1()
+	p.Routes = []netip.Prefix{pfx("::ffff:10.0.0.0/120")}
+	commit(rm, func(m *Mutation) {
+		m.upsertPeer(p)
+		m.SetPrefs(Prefs{RouteAll: true})
+	})
+	wantOutbound(t, rm, "10.0.0.5", k1, true)
+	wantOSRoutes(t, rm, "100.64.0.1/32", "fd7a:115c:a1e0::/48", "10.0.0.0/24")
+
+	// SetScore normalizes the same way.
+	res := commit(rm, func(m *Mutation) { m.SetScore(1, pfx("::ffff:10.0.0.0/120"), 100) })
+	if res.ScoresChanged != 1 {
+		t.Errorf("ScoresChanged = %d; want 1", res.ScoresChanged)
+	}
+	if _, ok := rm.scores[scoreKey{1, pfx("10.0.0.0/24")}]; !ok {
+		t.Errorf("score not stored under 10.0.0.0/24: %v", rm.scores)
+	}
 }

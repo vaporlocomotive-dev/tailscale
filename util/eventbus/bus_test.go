@@ -726,3 +726,54 @@ func swapLogBuf(t *testing.T) *bytes.Buffer {
 	t.Cleanup(func() { log.SetOutput(save) })
 	return logBuf
 }
+
+func TestCloseBlockedSubscriberUnblocksSibling(t *testing.T) {
+	b := eventbus.New()
+	defer b.Close()
+
+	pc := b.Client("pub")
+	pubA := eventbus.Publish[EventA](pc)
+	pubB := eventbus.Publish[EventB](pc)
+
+	sc := b.Client("sub")
+	subA := eventbus.Subscribe[EventA](sc)
+	subB := eventbus.Subscribe[EventB](sc)
+
+	pubA.Publish(EventA{1})
+	deadline := time.Now().Add(time.Second)
+	for len(b.Debugger().SubscribeQueue(sc)) < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for EventA to enter subscriber queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	pubB.Publish(EventB{2})
+	subA.Close()
+
+	select {
+	case got := <-subB.Events():
+		if got != (EventB{2}) {
+			t.Fatalf("got %v; want %v", got, EventB{2})
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing blocked subA did not unblock sibling subB")
+	}
+}
+
+func TestClientCloseRemovesFromDebuggerClients(t *testing.T) {
+	b := eventbus.New()
+
+	c1 := b.Client("ephemeral")
+	c2 := b.Client("persistent")
+
+	c1.Close()
+	<-c1.Done()
+
+	got := b.Debugger().Clients()
+	if len(got) != 1 || got[0] != c2 {
+		t.Fatalf("Debugger.Clients() = %v; want only persistent client %p", got, c2)
+	}
+
+	b.Close()
+	b.Close()
+}

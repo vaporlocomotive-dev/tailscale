@@ -284,10 +284,12 @@ func (pm *profileManager) matchingProfiles(uid ipn.WindowsUserID, f func(ipn.Log
 // that represent the same node/user as prefs.
 // The returned profiles are sorted by Name.
 func (pm *profileManager) findMatchingProfiles(uid ipn.WindowsUserID, prefs ipn.PrefsView) []ipn.LoginProfileView {
+	wantUserID := prefs.Persist().UserProfile().ID()
+	wantNodeID := prefs.Persist().NodeID()
 	return pm.matchingProfiles(uid, func(p ipn.LoginProfileView) bool {
 		return p.ControlURL() == prefs.ControlURL() &&
-			(p.UserProfile().ID() == prefs.Persist().UserProfile().ID() ||
-				p.NodeID() == prefs.Persist().NodeID())
+			((!wantUserID.IsZero() && p.UserProfile().ID() == wantUserID) ||
+				(wantNodeID != "" && p.NodeID() == wantNodeID))
 	})
 }
 
@@ -348,10 +350,15 @@ func (pm *profileManager) setUnattendedModeAsConfigured() error {
 // is logged into so that we can keep track of things like their domain name
 // across user switches to disambiguate the same account but a different tailnet.
 func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile) error {
+	_, err := pm.setPrefs(prefsIn, np)
+	return err
+}
+
+func (pm *profileManager) setPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile) (switchedProfile bool, err error) {
 	cp := pm.currentProfile
 	if persist := prefsIn.Persist(); !persist.Valid() || persist.NodeID() == "" || persist.UserProfile().LoginName() == "" {
 		// We don't know anything about this profile, so ignore it for now.
-		return pm.setProfilePrefsNoPermCheck(pm.currentProfile, prefsIn.AsStruct().View())
+		return false, pm.setProfilePrefsNoPermCheck(pm.currentProfile, prefsIn.AsStruct().View())
 	}
 
 	// Check if we already have an existing profile that matches the user/node.
@@ -388,7 +395,8 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 	// so features migrated from LocalBackend to external packages should not be affected.
 	//
 	// See tailscale/corp#28014.
-	if !cp.Equals(pm.currentProfile) {
+	switchedProfile = !cp.Equals(pm.currentProfile)
+	if switchedProfile {
 		const sameNode = false // implicit profile switch
 		pm.currentProfile = cp
 		pm.prefs = prefsIn.AsStruct().View()
@@ -397,11 +405,11 @@ func (pm *profileManager) SetPrefs(prefsIn ipn.PrefsView, np ipn.NetworkProfile)
 		}
 		pm.extHost.NotifyProfileChange(cp, prefsIn, sameNode)
 	}
-	cp, err := pm.setProfilePrefs(nil, prefsIn, np)
+	cp, err = pm.setProfilePrefs(nil, prefsIn, np)
 	if err != nil {
-		return err
+		return switchedProfile, err
 	}
-	return pm.setProfileAsUserDefault(cp)
+	return switchedProfile, pm.setProfileAsUserDefault(cp)
 }
 
 // setProfilePrefs is like [profileManager.SetPrefs], but sets prefs for the specified [ipn.LoginProfile],
@@ -689,7 +697,10 @@ func (pm *profileManager) loadSavedPrefs(k ipn.StateKey) (ipn.PrefsView, error) 
 		// attestation key mechanism (most likely the TPM changed), but we
 		// should at least proceed with client startup.
 		origErr := err
-		savedPrefs.Persist.AttestationKey = &noopAttestationKey{}
+		savedPrefs = ipn.NewPrefs()
+		savedPrefs.Persist = &persist.Persist{
+			AttestationKey: &noopAttestationKey{},
+		}
 		if err := ipn.PrefsFromBytes(bs, savedPrefs); err != nil {
 			return ipn.PrefsView{}, fmt.Errorf("parsing saved prefs: %w", err)
 		} else {
@@ -773,14 +784,14 @@ func (pm *profileManager) deleteCurrentProfile() error {
 // deleteProfileNoPermCheck is like [profileManager.DeleteProfile],
 // but it doesn't check user's access rights to the profile.
 func (pm *profileManager) deleteProfileNoPermCheck(profile ipn.LoginProfileView) error {
-	if profile.ID() == pm.currentProfile.ID() {
-		pm.SwitchToNewProfile()
-	}
 	if err := pm.WriteState(profile.Key(), nil); err != nil {
 		return err
 	}
 	delete(pm.knownProfiles, profile.ID())
 	metricDeleteProfile.Add(1)
+	if profile.ID() == pm.currentProfile.ID() {
+		pm.SwitchToNewProfile()
+	}
 	return pm.writeKnownProfiles()
 }
 
@@ -925,12 +936,15 @@ func readAutoStartKey(store ipn.StateStore, goos string) (ipn.StateKey, error) {
 func readKnownProfiles(store ipn.StateStore) (map[ipn.ProfileID]ipn.LoginProfileView, error) {
 	var knownProfiles map[ipn.ProfileID]ipn.LoginProfileView
 	prfB, err := store.ReadState(ipn.KnownProfilesStateKey)
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		if err := json.Unmarshal(prfB, &knownProfiles); err != nil {
 			return nil, fmt.Errorf("unmarshaling known profiles: %w", err)
 		}
-	case ipn.ErrStateNotExist:
+		if knownProfiles == nil {
+			knownProfiles = make(map[ipn.ProfileID]ipn.LoginProfileView)
+		}
+	case errors.Is(err, ipn.ErrStateNotExist):
 		knownProfiles = make(map[ipn.ProfileID]ipn.LoginProfileView)
 	default:
 		return nil, fmt.Errorf("calling ReadState on state store: %w", err)

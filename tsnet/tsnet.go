@@ -2232,7 +2232,7 @@ func (s *Server) listen(network, addr string, lnOn listenOn) (net.Listener, erro
 	// When using a TUN with TCP, create a gVisor TCP listener.
 	// gVisor handles port 0 allocation natively.
 	var gonetLn net.Listener
-	if s.Tun != nil && isTCP {
+	if s.Tun != nil && isTCP && lnOn != listenOnFunnel {
 		gonetLn, err = s.listenTCP(network, host)
 		if err != nil {
 			return nil, err
@@ -2314,18 +2314,30 @@ func (s *Server) registerListener(network, addr string, host netip.AddrPort, lnO
 	}
 
 	ln := &listener{
-		s:       s,
-		keys:    keys,
-		addr:    addr,
-		closedc: make(chan struct{}),
-		conn:    make(chan net.Conn),
-		gonetLn: gonetLn,
+		s:                 s,
+		keys:              keys,
+		addr:              addr,
+		closedc:           make(chan struct{}),
+		conn:              make(chan net.Conn),
+		gonetLn:           gonetLn,
+		directGonetAccept: gonetLn != nil && lnOn == listenOnTailnet,
 	}
 	if s.listeners == nil {
 		s.listeners = make(map[listenKey]*listener)
 	}
 	for _, key := range keys {
 		s.listeners[key] = ln
+	}
+	if gonetLn != nil && lnOn == listenOnBoth {
+		go func() {
+			for {
+				c, err := gonetLn.Accept()
+				if err != nil {
+					return
+				}
+				ln.handle(c)
+			}
+		}()
 	}
 	return ln, nil
 }
@@ -2453,12 +2465,13 @@ type listener struct {
 
 	// gonetLn, if set, is the gonet.Listener that handles new connections.
 	// gonetLn is set by [listen] when a TUN is in use and terminates the listener.
-	// gonetLn is nil when TUN is nil.
-	gonetLn net.Listener
+	// gonetLn is nil when TUN is nil or for FunnelOnly listeners.
+	gonetLn           net.Listener
+	directGonetAccept bool // true iff gonetLn != nil && lnOn == listenOnTailnet
 }
 
 func (ln *listener) Accept() (net.Conn, error) {
-	if ln.gonetLn != nil {
+	if ln.directGonetAccept {
 		return ln.gonetLn.Accept()
 	}
 	select {

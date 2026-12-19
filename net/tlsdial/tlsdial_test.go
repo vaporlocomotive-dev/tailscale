@@ -6,6 +6,7 @@ package tlsdial
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -246,5 +247,46 @@ func TestCurveName(t *testing.T) {
 		if got := CurveName(tt.id); got != tt.want {
 			t.Errorf("CurveName(%v) = %q; want %q", tt.id, got, tt.want)
 		}
+	}
+}
+
+func TestVerifyConnectionNoPeerCertsNoPanic(t *testing.T) {
+	conf := Config(nil, nil)
+	if err := conf.VerifyConnection(tls.ConnectionState{ServerName: "example.com"}); err == nil {
+		t.Fatal("VerifyConnection with no peer certs succeeded; want error")
+	}
+}
+
+func TestSetConfigExpectedCertEmptyNameRejected(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(sayHi))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	conf := Config(nil, &tls.Config{RootCAs: roots})
+	conf.ServerName = "front.example"
+	SetConfigExpectedCert(conf, "")
+	if err := handshake(t, srv, conf); err == nil {
+		t.Fatal("handshake with empty expected cert name succeeded; want error")
+	}
+}
+
+func TestNewTransportIPServerName(t *testing.T) {
+	defer bakedroots.ResetForTest(t, nil)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(sayHi))
+	defer srv.Close()
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	bakedroots.ResetForTest(t, certPEM)
+
+	tr := NewTransport()
+	tr.DisableKeepAlives = true
+	res, err := (&http.Client{Transport: tr}).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("NewTransport GET %s: %v", srv.URL, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d; want 200", res.StatusCode)
 	}
 }

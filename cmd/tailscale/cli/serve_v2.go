@@ -740,17 +740,21 @@ func (e *serveEnv) runServeGetConfig(ctx context.Context, args []string) (err er
 				if !ok {
 					return nil, fmt.Errorf("service %q: HTTP/HTTPS is set but no handlers in config", svcName)
 				}
+				if len(handlers.Handlers) > 1 {
+					return nil, fmt.Errorf("service %q: port %d has multiple mount paths, which cannot be represented in the services config file format", svcName, port)
+				}
 				defaultHandler, ok := handlers.Handlers["/"]
 				if !ok {
 					return nil, fmt.Errorf("service %q: root handler not set", svcName)
 				}
-				if defaultHandler.Path != "" {
+				switch {
+				case defaultHandler.Path != "":
 					mak.Set(&sdf.Endpoints, &ppr, &conffile.Target{
 						Protocol:         conffile.ProtoFile,
 						Destination:      defaultHandler.Path,
 						DestinationPorts: tailcfg.PortRange{},
 					})
-				} else if defaultHandler.Proxy != "" {
+				case defaultHandler.Proxy != "":
 					if strings.HasPrefix(defaultHandler.Proxy, "unix:") {
 						// HTTP over unix socket: h.Proxy is "unix:/path" without "://".
 						// The inbound protocol is HTTP(S); infer from useTLS.
@@ -763,26 +767,45 @@ func (e *serveEnv) runServeGetConfig(ctx context.Context, args []string) (err er
 							Destination: defaultHandler.Proxy,
 						})
 					} else {
-						proto, rest, ok := strings.Cut(defaultHandler.Proxy, "://")
-						if !ok {
-							return nil, fmt.Errorf("service %q: invalid proxy handler %q", svcName, defaultHandler.Proxy)
-						}
-						host, portStr, err := net.SplitHostPort(rest)
+						u, err := url.Parse(defaultHandler.Proxy)
 						if err != nil {
 							return nil, fmt.Errorf("service %q: invalid proxy handler %q: %w", svcName, defaultHandler.Proxy, err)
 						}
+						proto := conffile.ServiceProtocol(u.Scheme)
+						switch proto {
+						case conffile.ProtoHTTP, conffile.ProtoHTTPS, conffile.ProtoHTTPSInsecure:
+						default:
+							return nil, fmt.Errorf("service %q: invalid proxy handler %q: unsupported scheme %q", svcName, defaultHandler.Proxy, u.Scheme)
+						}
+						if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+							return nil, fmt.Errorf("service %q: proxy handler %q with path or query cannot be represented in the services config file format", svcName, defaultHandler.Proxy)
+						}
+						host := u.Hostname()
+						if host == "" {
+							return nil, fmt.Errorf("service %q: invalid proxy handler %q: missing host", svcName, defaultHandler.Proxy)
+						}
+						portStr := u.Port()
+						if portStr == "" {
+							if proto == conffile.ProtoHTTP {
+								portStr = "80"
+							} else {
+								portStr = "443"
+							}
+						}
 
-						port, err := strconv.ParseUint(portStr, 10, 16)
+						destPort, err := strconv.ParseUint(portStr, 10, 16)
 						if err != nil {
 							return nil, fmt.Errorf("service %q: parse port %q: %w", svcName, portStr, err)
 						}
 
 						mak.Set(&sdf.Endpoints, &ppr, &conffile.Target{
-							Protocol:         conffile.ServiceProtocol(proto),
+							Protocol:         proto,
 							Destination:      host,
-							DestinationPorts: tailcfg.PortRange{First: uint16(port), Last: uint16(port)},
+							DestinationPorts: tailcfg.PortRange{First: uint16(destPort), Last: uint16(destPort)},
 						})
 					}
+				default:
+					return nil, fmt.Errorf("service %q: handler on port %d cannot be represented in the services config file format", svcName, port)
 				}
 			}
 		}
@@ -1427,7 +1450,7 @@ func srvTypeAndPortFromFlags(e *serveEnv) (srvType serveType, srvPort uint16, er
 	for k, v := range sourceMap {
 		if v != 0 {
 			if v > math.MaxUint16 {
-				return 0, 0, fmt.Errorf("port number %d is too high for %s flag", v, srvType)
+				return 0, 0, fmt.Errorf("port number %d is too high for %s flag", v, k)
 			}
 			srcTypeCount++
 			srvType = k
@@ -1586,6 +1609,20 @@ func (e *serveEnv) removeWebServe(sc *ipn.ServeConfig, dnsName string, srvPort u
 		}
 	} else {
 		targetExists = sc.WebHandlerExists(svcName, hp, mount)
+		// Directory mounts are stored with a trailing slash (applyWebServe),
+		// so accept "--set-path /dir off" without forcing the trailing slash.
+		if !targetExists && mount != "/" {
+			var alt string
+			if strings.HasSuffix(mount, "/") {
+				alt = strings.TrimSuffix(mount, "/")
+			} else {
+				alt = mount + "/"
+			}
+			if sc.WebHandlerExists(svcName, hp, alt) {
+				targetExists = true
+				mount = alt
+			}
+		}
 		mounts = []string{mount}
 	}
 

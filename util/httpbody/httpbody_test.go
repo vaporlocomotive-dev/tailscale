@@ -273,3 +273,115 @@ func TestMaxSizeContext(t *testing.T) {
 		t.Errorf("MaxSize(unlimited) = %d, want 0", got)
 	}
 }
+
+type scriptedRead struct {
+	data string
+	err  error
+}
+
+type scriptedBody struct {
+	reads []scriptedRead
+	idx   int
+}
+
+func (s *scriptedBody) Read(p []byte) (int, error) {
+	if s.idx >= len(s.reads) {
+		return 0, io.EOF
+	}
+	r := s.reads[s.idx]
+	s.idx++
+	n := copy(p, r.data)
+	return n, r.err
+}
+
+func (s *scriptedBody) Close() error { return nil }
+
+func TestLimitSizeProbeEmptyRead(t *testing.T) {
+	errBoom := errors.New("boom")
+	readHello := func(t *testing.T, r io.Reader) {
+		t.Helper()
+		buf := make([]byte, 5)
+		if n, err := r.Read(buf); n != 5 || err != nil || string(buf) != "hello" {
+			t.Fatalf("first Read = (%d, %q, %v), want (5, %q, nil)", n, string(buf[:n]), err, "hello")
+		}
+	}
+
+	t.Run("empty_probe_then_eof", func(t *testing.T) {
+		res := &http.Response{Body: &scriptedBody{reads: []scriptedRead{
+			{data: "hello"},
+			{},
+			{},
+			{err: io.EOF},
+		}}}
+		LimitSizeTo(res, 5)
+		readHello(t, res.Body)
+
+		buf := make([]byte, 1)
+		for range 2 {
+			if n, err := res.Body.Read(buf); n != 0 || err != nil {
+				t.Fatalf("empty probe Read = (%d, %v), want (0, nil)", n, err)
+			}
+		}
+		if n, err := res.Body.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("final Read = (%d, %v), want (0, io.EOF)", n, err)
+		}
+	})
+
+	t.Run("empty_probe_then_error", func(t *testing.T) {
+		res := &http.Response{Body: &scriptedBody{reads: []scriptedRead{
+			{data: "hello"},
+			{},
+			{err: errBoom},
+		}}}
+		LimitSizeTo(res, 5)
+		readHello(t, res.Body)
+
+		buf := make([]byte, 1)
+		if n, err := res.Body.Read(buf); n != 0 || err != nil {
+			t.Fatalf("empty probe Read = (%d, %v), want (0, nil)", n, err)
+		}
+		if n, err := res.Body.Read(buf); n != 0 || !errors.Is(err, errBoom) {
+			t.Fatalf("error Read = (%d, %v), want (0, %v)", n, err, errBoom)
+		}
+	})
+
+	t.Run("empty_probe_then_extra_byte", func(t *testing.T) {
+		res := &http.Response{Body: &scriptedBody{reads: []scriptedRead{
+			{data: "hello"},
+			{},
+			{data: "!"},
+		}}}
+		LimitSizeTo(res, 5)
+		readHello(t, res.Body)
+
+		buf := make([]byte, 1)
+		if n, err := res.Body.Read(buf); n != 0 || err != nil {
+			t.Fatalf("empty probe Read = (%d, %v), want (0, nil)", n, err)
+		}
+		for range 2 {
+			if n, err := res.Body.Read(buf); n != 0 || !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("oversize Read = (%d, %v), want (0, ErrTooLarge)", n, err)
+			}
+		}
+	})
+
+	t.Run("empty_probe_then_extra_byte_with_eof", func(t *testing.T) {
+		res := &http.Response{Body: &scriptedBody{reads: []scriptedRead{
+			{data: "hello"},
+			{},
+			{data: "!", err: io.EOF},
+		}}}
+		LimitSizeTo(res, 5)
+		readHello(t, res.Body)
+
+		buf := make([]byte, 1)
+		if n, err := res.Body.Read(buf); n != 0 || err != nil {
+			t.Fatalf("empty probe Read = (%d, %v), want (0, nil)", n, err)
+		}
+		for range 2 {
+			if n, err := res.Body.Read(buf); n != 0 || !errors.Is(err, ErrTooLarge) {
+				t.Fatalf("oversize Read = (%d, %v), want (0, ErrTooLarge)", n, err)
+			}
+		}
+	})
+}

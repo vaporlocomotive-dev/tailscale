@@ -125,8 +125,7 @@ func (opts managerOptions) New() *manager {
 // It blocks until all spawned goroutines have stopped running.
 func (m *manager) Shutdown() {
 	if m != nil {
-		m.deleter.shutdown()
-		m.deleter.group.Wait()
+		m.deleter.Shutdown()
 	}
 }
 
@@ -270,7 +269,7 @@ func redactError(root error) error {
 
 var (
 	rxExtensionSuffix = regexp.MustCompile(`(\.[a-zA-Z0-9]{0,3}[a-zA-Z][a-zA-Z0-9]{0,3})*$`)
-	rxNumberSuffix    = regexp.MustCompile(` \([0-9]+\)`)
+	rxNumberSuffix    = regexp.MustCompile(` \([0-9]+\)$`)
 )
 
 // nextFilename returns the next filename in a sequence.

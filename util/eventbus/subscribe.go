@@ -237,6 +237,13 @@ func (s *Subscriber[T]) dispatchTyped(
 ) bool {
 	t := vals.Peek().Event.(T)
 
+	select {
+	case <-s.core.stop.Done():
+		vals.Drop()
+		return true
+	default:
+	}
+
 	start := time.Now()
 	s.core.slow.Reset(slowSubscriberTimeout)
 	defer s.core.slow.Stop()
@@ -247,6 +254,9 @@ func (s *Subscriber[T]) dispatchTyped(
 		// delivers a value on s.read.
 		select {
 		case s.read <- t:
+			vals.Drop()
+			return true
+		case <-s.core.stop.Done():
 			vals.Drop()
 			return true
 		case val := <-acceptCh():

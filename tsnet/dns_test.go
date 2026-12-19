@@ -511,6 +511,32 @@ func TestLookupIPLiteral(t *testing.T) {
 	}
 }
 
+func TestLookupIPSplitDNSCaseInsensitive(t *testing.T) {
+	upstream := startFakeDNS(t, map[string][]netip.Addr{
+		"db.corp.example.com.": {netip.MustParseAddr("192.0.2.10")},
+	})
+	s := startDNSResTestServer(t, &tailcfg.DNSConfig{
+		Proxied: true,
+		Routes: map[string][]*dnstype.Resolver{
+			"corp.example.com.": {{Addr: upstream.addr()}},
+		},
+	})
+	_ = useFakeHostDNS(t, s, map[string][]netip.Addr{
+		"db.corp.example.com.": {netip.MustParseAddr("198.51.100.99")},
+	})
+
+	want := []netip.Addr{netip.MustParseAddr("192.0.2.10")}
+	for _, host := range []string{"DB.CORP.EXAMPLE.COM", "db.Corp.Example.Com"} {
+		got, err := s.LookupIP(t.Context(), "ip4", host)
+		if err != nil {
+			t.Fatalf("LookupIP(%q): %v", host, err)
+		}
+		if !equalAddrs(got, want) {
+			t.Errorf("LookupIP(%q) = %v; want %v (bypassed split DNS)", host, got, want)
+		}
+	}
+}
+
 func isNotFound(err error) bool {
 	var dnsErr *net.DNSError
 	return errors.As(err, &dnsErr) && dnsErr.IsNotFound

@@ -32,10 +32,14 @@ func (h AUMHash) String() string {
 // UnmarshalText implements encoding.TextUnmarshaler.
 func (h *AUMHash) UnmarshalText(text []byte) error {
 	if ln := base32StdNoPad.DecodedLen(len(text)); ln != len(h) {
-		return fmt.Errorf("tka.AUMHash.UnmarshalText: text wrong length: %d, want %d", ln, len(text))
+		return fmt.Errorf("tka.AUMHash.UnmarshalText: text wrong length: %d, want %d", ln, len(h))
 	}
-	if _, err := base32StdNoPad.Decode(h[:], text); err != nil {
+	n, err := base32StdNoPad.Decode(h[:], text)
+	if err != nil {
 		return fmt.Errorf("tka.AUMHash.UnmarshalText: %w", err)
+	}
+	if n != len(h) {
+		return fmt.Errorf("tka.AUMHash.UnmarshalText: decoded wrong length: %d, want %d", n, len(h))
 	}
 	return nil
 }

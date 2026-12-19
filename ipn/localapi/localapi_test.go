@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/health"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/conffile"
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal"
 	"tailscale.com/ipn/ipnstate"
@@ -833,5 +835,54 @@ func TestServeDialSelf(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReloadConfigError(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "tailscale.conf")
+	if err := os.WriteFile(confPath, []byte(`{"version":"alpha0"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := conffile.Load(confPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
+	sys.InitialConfig = conf
+	sys.Set(new(mem.Store))
+	eng, err := wgengine.NewFakeUserspaceEngine(logger.Discard, sys.Set, sys.HealthTracker.Get(), sys.UserMetricsRegistry(), sys.Bus.Get())
+	if err != nil {
+		t.Fatalf("NewFakeUserspaceEngine: %v", err)
+	}
+	t.Cleanup(eng.Close)
+	sys.Set(eng)
+	lb, err := ipnlocal.NewLocalBackend(logger.Discard, logid.PublicID{}, sys, 0)
+	if err != nil {
+		t.Fatalf("NewLocalBackend: %v", err)
+	}
+	t.Cleanup(lb.Shutdown)
+
+	if err := os.WriteFile(confPath, []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	h := handlerForTest(t, &Handler{b: lb, PermitWrite: true})
+	req := httptest.NewRequest("POST", "http://local-tailscaled.sock/localapi/v0/reload-config", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body: %s", rec.Code, rec.Body.String())
+	}
+	var res apitype.ReloadConfigResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal ReloadConfigResponse (%q): %v", rec.Body.String(), err)
+	}
+	if res.Reloaded {
+		t.Errorf("Reloaded = true, want false")
+	}
+	if res.Err == "" {
+		t.Errorf("Err = %q, want non-empty error message", res.Err)
 	}
 }

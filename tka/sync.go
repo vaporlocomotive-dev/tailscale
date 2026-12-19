@@ -88,7 +88,7 @@ func (a *Authority) SyncOffer(storage Chonk) (SyncOffer, error) {
 	for range maxSyncHeadIntersectionIter {
 		parent, err := storage.AUM(curs)
 		if err != nil {
-			if err != os.ErrNotExist {
+			if !errors.Is(err, os.ErrNotExist) {
 				return SyncOffer{}, err
 			}
 			break
@@ -103,7 +103,11 @@ func (a *Authority) SyncOffer(storage Chonk) (SyncOffer, error) {
 			out.Ancestors = append(out.Ancestors, curs)
 		}
 
-		copy(curs[:], parent.PrevAUMHash)
+		parentHash, hasParent := parent.Parent()
+		if !hasParent {
+			break
+		}
+		curs = parentHash
 	}
 
 	out.Ancestors = append(out.Ancestors, oldest)
@@ -148,7 +152,7 @@ func computeSyncIntersection(storage Chonk, localOffer, remoteOffer SyncOffer) (
 	var hasRemoteHead bool
 	_, err := storage.AUM(remoteOffer.Head)
 	if err != nil {
-		if err != os.ErrNotExist {
+		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	} else {
@@ -160,7 +164,7 @@ func computeSyncIntersection(storage Chonk, localOffer, remoteOffer SyncOffer) (
 		for range maxSyncHeadIntersectionIter {
 			parent, err := storage.AUM(curs)
 			if err != nil {
-				if err != os.ErrNotExist {
+				if !errors.Is(err, os.ErrNotExist) {
 					return nil, err
 				}
 				break
@@ -171,7 +175,11 @@ func computeSyncIntersection(storage Chonk, localOffer, remoteOffer SyncOffer) (
 				return &intersection{headIntersection: &h}, nil
 			}
 
-			copy(curs[:], parent.PrevAUMHash)
+			parentHash, hasParent := parent.Parent()
+			if !hasParent {
+				break
+			}
+			curs = parentHash
 		}
 	}
 
@@ -188,7 +196,7 @@ func computeSyncIntersection(storage Chonk, localOffer, remoteOffer SyncOffer) (
 	for _, a := range remoteOffer.Ancestors {
 		state, err := computeStateAt(storage, maxSyncIter, a)
 		if err != nil {
-			if err != os.ErrNotExist {
+			if !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("computeStateAt: %v", err)
 			}
 			continue
@@ -301,7 +309,7 @@ func SeedAUMs(t testenv.TB, config SeedAUMConfig) {
 			updater := primaryNode.authority.NewUpdater(config.Signer)
 			if action == "add" {
 				if err := updater.AddKey(key); err != nil {
-					t.Fatalf("error from updater.AddKey: %v")
+					t.Fatalf("error from updater.AddKey: %v", err)
 				}
 			} else {
 				if err := updater.RemoveKey(key.MustID()); err != nil {
